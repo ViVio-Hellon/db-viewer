@@ -226,9 +226,6 @@ class RustParityR0Test(unittest.TestCase):
         html = html.replace(token, "<TOKEN>")
         html = re.sub(r'(const SCREEN_ID = |screen_id[^\n]*?)"[0-9a-f]{32}"', r'\1"<SCREEN>"', html)
         html = re.sub(r'"[0-9a-f]{32}"', '"<SCREEN>"', html)
-        # 利用者と権限は R3(権限)で揃える。いまは帯のその 2 つだけ伏せて比べる
-        html = re.sub(r'<span class="v" id="rb-user"[^>]*>[^<]*</span>', '<span id="rb-user"/>', html)
-        html = re.sub(r'<span class="v" id="rb-level">[^<]*</span>', '<span id="rb-level"/>', html)
         return html
 
     def test_list_page_same_html(self):
@@ -270,6 +267,168 @@ class RustParityR0Test(unittest.TestCase):
         line = next(l for l in logs[0].read_text(encoding="utf-8").splitlines() if "待ち受け開始" in l)
         self.assertRegex(line, r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \| dbviewer\.server \| INFO \| 待ち受け開始: http://127\.0\.0\.1:\d+/\?t=")
 
+
+
+# ----------------------------------------------------------------------
+# R1: DB 接続・一覧(POST /api/list/data)
+# ----------------------------------------------------------------------
+def _make_settings_file(path: Path, easy: dict, rights: list[tuple]) -> None:
+    """設定ファイルを先に作っておく(Python と同じ表。かんたん設定と権限の行を入れる)。"""
+    import sqlite3
+    sys.path.insert(0, str(ROOT))
+    from dbviewer import settings_file
+    from contextlib import closing
+    with closing(sqlite3.connect(path)) as c, c:
+        settings_file.create_tables(c)
+        for (db, table), cols in easy.items():
+            c.execute('INSERT INTO "かんたん設定" VALUES (?, ?, ?, ?, ?)',
+                      (os.path.normcase(os.path.normpath(str(db))), table, json.dumps({"columns": cols}, ensure_ascii=False), "t", "x"))
+        for r in rights:
+            c.execute('INSERT INTO "アクセス権限" ("ログインID", "PC名", "権限", "有効", "備考") VALUES (?, ?, ?, ?, ?)', r)
+
+
+def _make_db(root: Path) -> Path:
+    import sqlite3
+    sys.path.insert(0, str(ROOT))
+    from tests._fixture_db import fresh_db_path
+    from contextlib import closing
+    db = fresh_db_path(root)
+    with closing(sqlite3.connect(db)) as c, c:
+        c.execute("CREATE TABLE 値いろいろ (番号 INTEGER, 名前 TEXT, 数 REAL, 日付 TEXT, 区分 TEXT, 済 INTEGER, 塊 BLOB, 隠す TEXT)")
+        c.executemany("INSERT INTO 値いろいろ VALUES (?,?,?,?,?,?,?,?)", [
+            (1, "ﾊﾝﾏｰ", 0.1, "2026/10/15", "A", -1, b"a'b\x00", "x"),
+            (2, "全角１２３", 1e-05, "2026-1-2 3:04", "B", 0, None, None),
+            (3, None, 3.0, "", "A", 1, None, "y"),
+            (4, "007", 1.5e16, "2026/13/40", None, None, b"\xff", ""),
+            (5, " 前後 ", -2.5, None, "C", 0, None, None),
+            (6, "1,234", 1234567890123456.7, "2026/10/15 08:00:00", "B", -1, None, None)])
+        c.execute("CREATE TABLE 中の設定 (a TEXT, b INTEGER)")
+        c.execute("INSERT INTO 中の設定 VALUES ('z', 9)")
+        c.execute("CREATE TABLE ツールの設定 (表 TEXT, 設定 TEXT)")
+        c.execute("INSERT INTO ツールの設定 VALUES ('中の設定', ?)",
+                  (json.dumps({"columns": {"b": {"show": False}, "a": {"input": "combo"}}}),))
+        c.execute("CREATE TABLE ツールで足した表 (表 TEXT)")
+        c.execute("INSERT INTO ツールで足した表 VALUES ('中の設定')")
+        c.execute("CREATE TABLE 空の表 (x TEXT)")
+    return db
+
+
+EASY = {
+    "番号": {"show": True, "input": "spin", "step": 0.5},
+    "名前": {"click": "open", "place": "C:/x/{値}", "match": "text"},
+    "区分": {"input": "combo", "options": ["A", "B", " ", 3]},
+    "済": {"input": "check", "print": False},
+    "日付": {"input": "calendar", "click": "url", "url": "http://x/{値}"},
+    "数": {"input": "auto_new_user"},
+    "隠す": {"show": False},
+    "塊": {"input": "file"},
+}
+
+
+class _ParityBase(unittest.TestCase):
+    RIGHTS: list[tuple] = []
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.db = _make_db(root)
+        sf = root / "DBビューア設定.sqlite3"
+        _make_settings_file(sf, {(cls.db, "値いろいろ"): EASY}, cls.RIGHTS)
+        cfg = root / "user_config.json"
+        cfg.write_text(json.dumps({"db_path": str(cls.db), "settings_file": str(sf), "access_log": True,
+                                   "grid_view::list::4::値いろいろ": {"order": ["名前", "番号"], "hidden": ["区分"],
+                                                                     "widths": {"名前": 12, "数": "300.9"}}},
+                                  ensure_ascii=False, indent=2), encoding="utf-8")
+        cls.servers = {}
+        try:
+            for kind in ("python", "rust"):
+                cls.servers[kind] = _Server(kind, root, cfg, free_port())
+        except Exception:
+            for s in cls.servers.values():
+                s.stop()
+            cls._tmp.cleanup()
+            raise
+        cls.py, cls.rs = cls.servers["python"], cls.servers["rust"]
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in cls.servers.values():
+            s.stop()
+        cls._tmp.cleanup()
+
+    def same_data(self, body):
+        ps, _, pb = self.py.get("/api/list/data", method="POST", body=body)
+        rs, _, rb = self.rs.get("/api/list/data", method="POST", body=body)
+        self.assertEqual(ps, rs, (body, pb, rb))
+        if pb != rb:
+            diffs = [k for k in sorted(set(pb) | set(rb)) if pb.get(k) != rb.get(k)]
+            detail = {k: (pb.get(k), rb.get(k)) for k in diffs}
+            self.fail(f"/api/list/data {body} が違います: {json.dumps(detail, ensure_ascii=False)[:3000]}")
+        return pb
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR1Test(_ParityBase):
+    def test_list_data_every_table(self):
+        first = self.same_data({})                     # 全般設定のメインテーブル
+        self.assertEqual(first["table"], "作業標準管理")
+        names = [t["name"] for t in first["tables"]]
+        self.assertIn("値いろいろ", names)
+        for t in names:
+            d = self.same_data({"table": t})
+            self.assertEqual(d["table"], t)
+
+    def test_values_and_easy_settings(self):
+        d = self.same_data({"table": "値いろいろ"})
+        self.assertEqual(d["edit"]["columns"]["区分"].get("fixed"), True)
+        self.assertNotIn("隠す", [c["name"] for c in d["columns"]])
+        d = self.same_data({"table": "中の設定"})       # DB の中の「ツールの設定」(0.20.0 まで)
+        self.assertEqual([c["name"] for c in d["columns"]], ["a"])
+
+    def test_list_page_after_login(self):
+        self.same_data({})
+        ps, _, pb = self.py.request("/list", token=False)
+        rs, _, rb = self.rs.request("/list", token=False)
+        p = RustParityR0Test._mask(pb.decode("utf-8"), self.py.token)
+        r = RustParityR0Test._mask(rb.decode("utf-8"), self.rs.token)
+        self.assertEqual(p, r)
+        self.assertIn('id="rb-level">編集可<', r)
+
+    def test_access_log_written(self):
+        self.same_data({})
+        text = (self.db.parent / "Access.log").read_bytes().decode("cp932")
+        lines = [l for l in text.split("\r\n") if l]
+        self.assertGreaterEqual(len(lines), 2)                # Python と Rust が 1 行ずつ
+        a, b = lines[-2].split("\t"), lines[-1].split("\t")
+        self.assertEqual(len(a), len(b))
+        self.assertEqual(a[3:], b[3:])                         # ユーザー・文・版が同じ
+
+    def test_no_db_refused_same(self):
+        cfg = self.py.dir.parent / "user_config.json"
+        before = cfg.read_text(encoding="utf-8")
+        data = json.loads(before)
+        try:
+            data["db_path"] = str(self.db.parent / "無い.sqlite3")
+            cfg.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            (ps, _, pb), (rs, _, rb) = (self.py.get("/api/list/data", method="POST", body={}),
+                                        self.rs.get("/api/list/data", method="POST", body={}))
+            self.assertEqual((ps, pb), (rs, rb))
+            self.assertEqual(ps, 409)
+        finally:
+            cfg.write_text(before, encoding="utf-8")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR1ViewOnlyTest(_ParityBase):
+    """権限の行があって、この PC が当てはまらない → 閲覧のみ(直す・足す・消すが出ない)。"""
+    RIGHTS = [("だれか", "", "編集可", 1, ""), ("Xfa-Ngyinazawa", "", "閲覧のみ", 1, ""),
+              ("", "NLM-NGY-240638", "dbviewer:edit", "無効", "")]
+
+    def test_view_only(self):
+        d = self.same_data({"table": "値いろいろ"})
+        self.assertFalse(d["edit"]["allowed"])
+        self.assertFalse(d["setup"]["can_add_column"])
 
 if __name__ == "__main__":
     unittest.main()

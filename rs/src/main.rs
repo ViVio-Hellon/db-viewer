@@ -5,6 +5,15 @@
 //!   4. `/api/shutdown` か Ctrl+C で終わる。終わるときに自分のロックを消す
 
 mod app_config;
+mod auth;
+mod db;
+mod grid;
+mod list;
+mod settings_file;
+mod setup;
+mod shared;
+mod simple;
+mod vba;
 mod launch_guard;
 mod logging;
 mod paths;

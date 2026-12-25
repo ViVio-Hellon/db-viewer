@@ -123,6 +123,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/health", get(health))
         .route("/api/alive", post(alive))
         .route("/api/shutdown", post(shutdown))
+        .route("/api/list/data", post(crate::list::api_data))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), security))
         .with_state(state)
@@ -168,7 +169,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_known_route(path: &str) -> bool {
-    matches!(path, "/" | "/list" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown") || path.starts_with("/static/")
+    matches!(path, "/" | "/list" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/list/data") || path.starts_with("/static/")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -188,6 +189,7 @@ async fn security(State(st): State<Shared>, req: Request, next: Next) -> Respons
             crate::logging::warn("app", &format!("ほかのページからの画面の読み込みを断りました: {path} ({site})"));
             return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], FOREIGN_PAGE_HTML).into_response();
         }
+        login_required(&st, &path);
         return next.run(req).await;
     }
     if !site.is_empty() && site != "same-origin" && site != "none" {
@@ -207,7 +209,24 @@ async fn security(State(st): State<Shared>, req: Request, next: Next) -> Respons
         crate::logging::warn("app", &format!("トークン不一致で拒否: {path}"));
         return (StatusCode::UNAUTHORIZED, Json(error_json("bad_token", "この画面は無効になりました。アプリを開き直してください"))).into_response();
     }
+    login_required(&st, &path);
     next.run(req).await
+}
+
+pub const LOGIN_EXEMPT_PREFIXES: [&str; 4] = ["/static/", "/api/settings/", "/api/fs/", "/api/log/"];
+pub const LOGIN_EXEMPT_PATHS: [&str; 11] = ["/", "/login", "/api/login", "/api/logout", "/api/session", "/api/health", "/api/alive", "/api/jobs", "/api/shutdown", "/settings", "/favicon.ico"];
+
+/// 画面を開けば、この PC のログイン ID・PC 名で自動で入る(Python `_login_required`)。
+fn login_required(st: &AppState, path: &str) {
+    let a = crate::auth::Auth::new(&st.settings, &st.conf);
+    if LOGIN_EXEMPT_PATHS.contains(&path) || LOGIN_EXEMPT_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        if a.current().is_some() {
+            a.touch();
+        }
+        return;
+    }
+    a.ensure();
+    a.touch();
 }
 
 // ------------------------------------------------------------------
@@ -219,12 +238,11 @@ fn favicon_svg() -> String {
 }
 
 fn db_ribbon(st: &AppState) -> (String, String) {
-    let text = st.settings.get_str("db_path");
-    if text.trim().is_empty() {
+    let sh = crate::shared::Shared::new(&st.settings, &st.conf);
+    if !sh.is_set() {
         return ("(DB を決めていません)".into(), String::new());
     }
-    let p = crate::paths::resolve_dir(&text, &crate::app_config::app_root());
-    let full = p.display().to_string();
+    let full = sh.db_path().display().to_string();
     let name = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
     (name, full)
 }
@@ -240,6 +258,11 @@ pub fn shell_context(st: &AppState, active: &str, headers: &HeaderMap) -> JValue
         context! { key => "settings", label => "設定", url => "/settings", note => "接続先・パス・この端末", badge => "", badge_kind => "todo", ready => true },
     ];
     let (db, db_path) = db_ribbon(st);
+    let s = crate::auth::Auth::new(&st.settings, &st.conf).current();
+    let (user, level, developer) = match &s {
+        Some(s) => (s.user_id.clone(), s.label().to_string(), s.developer),
+        None => (String::new(), String::new(), false),
+    };
     let screen_id = headers.get("X-Screen-Id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     context! {
         active => active,
@@ -251,7 +274,7 @@ pub fn shell_context(st: &AppState, active: &str, headers: &HeaderMap) -> JValue
         token => st.token.clone(),
         screen_id => screen_id,
         // 利用者と権限は R3(権限)で Python と同じ判定にする
-        ribbon => context! { db => db, db_path => db_path, user => network_id(), level => "", developer => false },
+        ribbon => context! { db => db, db_path => db_path, user => user, level => level, developer => developer },
         health_poll_ms => st.conf.health_poll_seconds() * 1000,
         log_poll_ms => (st.conf.job_poll_ms() * 3).max(500),
         alive_poll_ms => HEARTBEAT_MS,
@@ -338,13 +361,7 @@ async fn not_found(req: Request) -> Response {
 // API
 // ------------------------------------------------------------------
 fn db_mtime(st: &AppState) -> Option<f64> {
-    let text = st.settings.get_str("db_path");
-    if text.trim().is_empty() {
-        return None;
-    }
-    let p = crate::paths::resolve_dir(&text, &crate::app_config::app_root());
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
+    crate::shared::Shared::new(&st.settings, &st.conf).mtime()
 }
 
 async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
