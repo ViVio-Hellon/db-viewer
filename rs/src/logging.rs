@@ -119,6 +119,10 @@ fn write(name: &str, level: &str, msg: &str) {
     let logger = if name == TOOL_LOG_NAME { TOOL_LOG_NAME.to_string() } else { format!("dbviewer.{name}") };
     let line = format!("{} | {} | {} | {}\n", Local::now().format("%Y/%m/%d %H:%M:%S"), logger, level, msg);
     let _ = std::io::stderr().write_all(line.as_bytes());
+    // 置き場所が決まる前(init の前)はファイルに書かない(今いるフォルダに logs/ を作らない)
+    if STATE.lock().unwrap_or_else(|e| e.into_inner()).dir.is_none() {
+        return;
+    }
     let path = log_path_for_today();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
