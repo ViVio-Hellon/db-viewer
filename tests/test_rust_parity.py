@@ -215,7 +215,10 @@ class RustParityR0Test(unittest.TestCase):
             rs, rh, rb = self.rs.request(f"/static/{f}", token=False)
             self.assertEqual((ps, rs), (200, 200), f)
             self.assertEqual(pb, rb, f)
-            self.assertEqual(ph.get("content-type", "").split(";")[0], rh.get("content-type", "").split(";")[0], f)
+            # .js は Windows の Python だと application/javascript(OS の登録による)、Linux と Rust は text/javascript。
+            # ブラウザはどちらも同じに扱うので、同じものとして比べる
+            same = lambda t: t.split(";")[0].replace("application/javascript", "text/javascript")
+            self.assertEqual(same(ph.get("content-type", "")), same(rh.get("content-type", "")), f)
 
     # -- 画面 -----------------------------------------------------------
     @staticmethod
@@ -234,6 +237,8 @@ class RustParityR0Test(unittest.TestCase):
         self.assertEqual((ps, rs), (200, 200))
         p = self._mask(pb.decode("utf-8"), self.py.token)
         r = self._mask(rb.decode("utf-8"), self.rs.token)
+        if p != r and p.splitlines() == r.splitlines():
+            self.fail(f"一覧の画面の改行が違います(python {p.count(chr(13))} 個の CR / rust {r.count(chr(13))} 個)")
         if p != r:
             import difflib
             diff = "\n".join(list(difflib.unified_diff(p.splitlines(), r.splitlines(), "python", "rust", lineterm=""))[:60])

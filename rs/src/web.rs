@@ -84,7 +84,8 @@ fn templates(version: String) -> Environment<'static> {
         }
         out.write_str(&esc).map_err(|_| minijinja::Error::new(minijinja::ErrorKind::WriteFailure, "書けません"))
     });
-    env.set_loader(|name| Ok(TEMPLATE_DIR.get_file(name).and_then(|f| f.contents_utf8()).map(str::to_string)));
+    // 改行は LF に揃える(Jinja2 の newline_sequence と同じ。Windows で取り出したテンプレートは CRLF になる)
+    env.set_loader(|name| Ok(TEMPLATE_DIR.get_file(name).and_then(|f| f.contents_utf8()).map(|t| t.replace("\r\n", "\n"))));
     // Flask の url_for('static', filename=...) と同じ URL(版を付ける)
     env.add_function("url_for", move |endpoint: String, kwargs: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
         let filename: String = kwargs.get("filename")?;
@@ -412,6 +413,7 @@ mod tests {
         let conf = AppConfig::load_from(&d.path().join("none.json"));
         let mut env = templates(conf.version());
         env.add_template("t.html", "{{ v }}").unwrap();
+        assert!(!TEMPLATE_DIR.get_file("list.html").unwrap().contents_utf8().unwrap().is_empty());
         let out = env.get_template("t.html").unwrap().render(context! { v => "a/b<c>&\"d'" }).unwrap();
         assert_eq!(out, "a/b&lt;c&gt;&amp;&#34;d&#39;");
     }
