@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>@@DISPLAY_NAME@@ — 起動中</title>
+<style>/*
+  デザイントークン — 色・書体・寸法の唯一の出どころ
+  ここ以外(コンポーネントのCSS・HTML・JS)に色の直値を書かない。
+
+  設計の根拠は docs/UIUX設計指針.md:
+  - 操作は濃いトーン、データと地は淡いトーン。
+    平面をトーンで分け、平面内の分類を色相で分ける
+  - 色相の意味は現行(VBA由来)を引き継ぐ。変えるのは濃さだけ
+  - 上用=赤系 / 下用=緑系 の対応は入れ替えない
+  - 色は必ず形・位置・文言と併用する(色だけに頼らない)
+
+  【色の整え方】
+  操作の色は**色相を保ったまま、明度をそろえ、彩度を 15% 落として**あります
+  (OKLCh で L=0.47 / C×0.85。暗いテーマは L=0.70)。以前は色ごとに
+  明度が 0.44〜0.56 とばらつき、彩度も色相ごとの上限近くにあったため、
+  並べたときに1つの組に見えず、画面が騒がしくなっていました。
+  **色相は1つも動かしていない**ので、「橙っぽいのが印刷」という
+  現場の記憶はそのまま通用します。
+
+  資材・図・保管位置の色は**情報そのもの**なので基本は触っていません。
+  騒がしさの出どころは操作の色と罫線で、そこだけを直せば足ります。
+  ただし配置図のボード塗り(--mat-upper-fill/--mat-lower-fill/
+  --mat-fill-fill)だけは例外です。図の地(--mat-*-bg)を資材ごとに
+  淡く色分けしたことで、同じ色相の淡いボード塗りが地に埋もれて
+  「濁って見える」(現場の声)ようになっていたため、色相はVBAのまま
+  (上用=赤系/下用=緑系/補填=黄系)で濃さだけを地からはっきり離しました。
+
+  【構造の色は操作の色から独立させる】
+  画面の骨格(上の帯・現在地・焦点・選択行・タブ)は**ティール**で、
+  操作の7色とは別の系統にしてあります(§3.5)。以前は骨格の色が
+  実行ボタンと同じ青だったので、「押せるもの」と「いま見ている場所」が
+  同じ色で主張し合っていました。系統を分けると、青い塗りは実行だけを
+  意味するようになります。
+
+  この配色と造形は社内の SymfoNavi Data Hub に合わせてあります。
+  同じ現場で並べて使うものが別々の見た目だと、操作を覚え直すことになる
+  ためで、上の帯・角丸・影・淡い塗りのボタンはあちらの体系に寄せました。
+
+  3つの状態に対応する:
+    :root                        … ライト(既定)
+    prefers-color-scheme: dark   … OSがダーク、かつ明示指定なし
+    [data-theme="dark"|"light"]  … 利用者が明示的に選んだ場合
+
+  scripts/check_contrast.py が全ての「地/文字」対を検査する。
+*/
+:root{
+  /* 地・面・線 —— わずかに冷たい中間グレー。
+     **罫線は目立たせない。** 面の明度差と柔らかい影で分ける ──
+     箱を線で囲むほど、画面は「区画の集まり」に見えて中身が沈む */
+  --ground:#f3f6f8; --surface:#ffffff; --sunken:#f1f6f8; --raised:#e9f1f4;
+  --ink:#17232d; --muted:#5b6d79; --faint:#7d8f9a;
+  --rule:#dde5ea; --hairline:#e9eff2;
+  /* 骨格のアクセント。**操作の色とは別系統**(§3.5) */
+  --accent:#0b6d86; --accent-soft:#e7f2f5; --accent-line:#bcdde5; --on-accent:#ffffff;
+  --focus:#0b6d86;
+  /* 入力欄・押せる部品の輪郭。`--rule`(装飾の罫線)より濃い。
+     WCAG 1.4.11 は部品の輪郭に 3:1 を求める */
+  --field-line:#87969f;
+
+  /* ================================================================
+     上の帯 —— 画面のいちばん上に1本だけ置く暗い面
+
+     いま何が決まっているか(Lot・パレット・製品・拠点)と、
+     モード・終了を載せる。**暗い帯を1本通すと、下の作業面が明るく
+     広く見えます。** 明るい面ばかりだと、どこが枠でどこが中身かが
+     面積でしか分からなくなる。
+     帯の上の部品は「うっすら白を重ねる」だけで作り、
+     枠線や別の色は足さない ── 帯の中で更に色を増やすと騒がしくなる。
+     ================================================================ */
+  --bar-a:#153247; --bar-b:#1e6079;      /* 115deg のグラデーション */
+  --bar-ink:#ffffff; --bar-muted:#c3dbe4;
+  /* 帯の上の「未設定」。本文用の --state-error は暗い地では読めない */
+  --bar-alert:#ffc4bf;
+  /* 帯の上の「済み」。本文用の --state-ok は暗い地では読めない
+     (--bar-alert と同じ理由。起動待機画面の段の印にも使う) */
+  --bar-ok:#8ff0c4;
+  --bar-face:#ffffff14; --bar-face-on:#ffffff26; --bar-edge:#ffffff33;
+  --bar-focus:#7fe3ea;
+  --ctl-h:38px; --ctl-r:10px;            /* 帯の上の操作の寸法(1つに統一) */
+
+  /* 資材の意味(入れ替え禁止)。色相は情報なので動かさない。
+     ボード塗り(-fill)・輪郭(-line)は、図の地(-bg)に埋もれて
+     「濁って見える」という現場の声を受け、地からはっきり離る濃さに
+     している(色相はVBAのまま) */
+  /* **図の地は中立。** 地をボードと同じ色相で染めると、板が地に沈んで
+     どこまでが板か読めない(現場の指摘:「メインボードが背景色と
+     被らせているのも良くない」)。色相は板だけが持つ */
+  --mat-upper:#b4232a; --mat-upper-bg:#f4f6f8; --mat-upper-fill:#f19aa0; --mat-upper-line:#8c2f38;
+  --mat-lower:#125334; --mat-lower-bg:#f4f6f8; --mat-lower-fill:#93d8a8; --mat-lower-line:#2f6e4e;
+  --mat-angle:#0f766e; --mat-angle-bg:#f3fafa;
+  --mat-pallet:#1e3a8a; --mat-product:#c2410c;
+  /* **カットは1色。** 切る線・切り落とす帯・はみ出した板の輪郭は
+     どれも「ここを切る」という同じ事実なので、同じ色相でそろえる
+     (現場の指摘:「カットも色を統一」)。濃さだけで役割を分ける。
+     **橙にするのは資材と被らせないため** ── 以前は線が上用と同じ赤で、
+     上用の図では板とカットが同じ色相になっていた */
+  --cut-line:#8f3f06; --cut-zone:#bd6f2b;
+  /* 補填ボード(幅補填/丈補填)。主ボード(上用=赤系/下用=緑系)とは別の
+     色相(黄系)にして、キャプションを読まなくても見分けられるようにする
+     (現場の声:「補填ボードがあまりにも解かりにくい」)。上用/下用どちらの
+     図でも同じ色(THIN_*の色分けと同じ考え方) */
+  --mat-fill:#8a6d1f; --mat-fill-fill:#dcae2c; --mat-fill-line:#6e5618;
+
+  /* 細くて文字が入らないボードの色分け(30/50/100mm ほか)。
+     図の地(--mat-*-bg)の上に置かれ、幅mmは凡例で読む。
+     **色相はVBAのまま**(30=青 / 50=緑 / 100=紫)。現場の記憶を保つ */
+  --coded-30:#1e3a8a;   --coded-50:#125334;  --coded-100:#5b21b6;
+  --coded-tiny:#9f1239;  --coded-small:#9a3412; --coded-other:#155e75;
+
+  /* アングル配置図。バーは種類ではなく**並び順**を示す色(巡回)なので、
+     地と互いに見分けられることだけが要件 */
+  --angle-pallet:#8a5a2b; --angle-edge:#b4232a;
+  --angle-waste:#525b68; --angle-waste-fg:#ffffff;
+  --angle-bar-1:#1e4f80; --angle-bar-2:#215c3a; --angle-bar-3:#7c4a12;
+  --angle-bar-4:#5b2d82; --angle-bar-5:#0f5f52; --angle-bar-6:#8c2230;
+  --angle-bar-fg:#ffffff;
+
+  /* 保管位置マップ。**色の意味はVBA `clsMapBtn` のまま**:
+     検索で当たった棚=青 / いま見ている棚=赤。現場の記憶をそのまま使う。
+     在庫のある棚と空の棚も分ける(空まで同じ濃さだと物の在り処が読めない) */
+  --map-idle:#dbe3ec;   --map-idle-fg:#101720;
+  --map-empty:#f2f5f8;  --map-empty-fg:#556171;
+  --map-hit:#1e3a8a;    --map-hit-fg:#ffffff;
+  --map-active:#b4232a; --map-active-fg:#ffffff;
+  --map-line:#6b7683;
+
+  /* 操作の種類。**色相の意味は現行のまま、明度をそろえて彩度を落とす** */
+  --act-nav:#476528;     --act-nav-fg:#ffffff;
+  --act-run:#265aa0;     --act-run-fg:#ffffff;
+  --act-print:#923d23;   --act-print-fg:#ffffff;
+  --act-select:#904104;  --act-select-fg:#ffffff;
+  --act-find:#2d6940;
+  --act-danger:#9f2a2c;
+  --act-commit:#9f2a2c;  --act-commit-fg:#ffffff;
+  /* 中立。**押せるが主役ではない**もの。うっすら青みの地 */
+  --act-idle:#edf3f6;    --act-idle-fg:#294f63; --act-idle-line:#87969f;
+  --act-on:#2d6940;      --act-on-fg:#ffffff;
+  --act-fatigue:#7039a6; --act-fatigue-fg:#ffffff;
+
+  /* 状態。文字として地の上に乗るので、操作より一段濃い(L=0.45) */
+  --state-ok:#27633a; --state-warn:#883c02; --state-error:#982326; --state-info:#20549a;
+  --warn-bg:#fdf0f0; --warn-fg:#982326;
+  --ok-bg:#eef6f1;
+  --info-bg:#eef4fb; --info-fg:#20549a;
+  /* 上下共用モードの帯だけの色。warn(1P0113)/ok(プロテック)/info(EX)と
+     衝突しない第4の色が要る(§ モードバー) */
+  --shared-bg:#f2eefa; --shared-fg:#5b3a91;
+
+  /* ================================================================
+     暗い面 —— 機械が吐いたものを読む場所
+
+     触るものは明るく、読むものは暗く。明るい面ばかりの画面に暗い面が
+     1枚あると、それだけで「ここは性質が違う」と伝わる。
+     ログを長く読むときの目の負担も減る。
+     **明暗どちらのテーマでも同じ濃さ**にしてある ── ログはどちらの
+     テーマで見ても暗い面で読むもので、テーマで役割は変わらない。
+     ================================================================ */
+  --night:#0f2733; --night-ink:#dbeef3; --night-line:#23414f;
+  /* 暗いテーマでは、面の濃さでは地と分かれない。輪郭が担う */
+  --night-warn:#ffd38a;  --night-warn-bg:#2b2415;
+  --night-error:#ffaaa2; --night-error-bg:#2a1719;
+  --night-ok:#8ee0c0;
+
+  /* ================================================================
+     形 —— 角丸・影・動き
+
+     **角丸は用途で3段。** 大きい面ほど大きく丸める。全部同じにすると、
+     カードとタグが同じ「粒」に見えて階層が消える。
+     影は輪郭の代わり。線で囲むより、浮かせたほうが中身が前に出る。
+     ================================================================ */
+  --radius:10px;        /* カード・パネル・モーダル */
+  --radius-sm:7px;      /* ボタン・入力欄・タブ */
+  --radius-xs:6px;      /* 表の枠・小さい箱 */
+  --pill:999px;
+
+  /* 影は**広く・淡く・青みを帯びて**。真っ黒の狭い影は縁が見えて
+     「切り抜いて貼った」ように見える。広く散らすと紙が浮いて見える */
+  --shadow-sm:0 5px 18px rgb(21 56 77 / 5%);
+  --shadow:0 2px 6px rgb(21 56 77 / 4%), 0 10px 30px -8px rgb(21 56 77 / 12%);
+  --shadow-pop:0 25px 80px rgb(14 37 53 / 28%), 0 4px 12px rgb(14 37 53 / 10%);
+  /* 焦点の柔らかい輪。輪郭線と二重に出して、細い線でも気づけるようにする */
+  --focus-soft:color-mix(in srgb, var(--focus) 20%, transparent);
+  /* モーダルの背景。後ろを暗くして、前後の関係を作る */
+  --scrim:rgb(13 36 51 / 62%);
+
+  --sans:system-ui,-apple-system,"Segoe UI","Yu Gothic UI","Meiryo UI","Hiragino Sans",sans-serif;
+  --mono:ui-monospace,"SFMono-Regular","Cascadia Mono",Consolas,"Yu Gothic UI",monospace;
+
+  /* ================================================================
+     文字の階段 ── **大きさは6段しか使わない**
+
+     以前は 7 / 8 / 9 / 10 / 10.5 / 11 / 11.5 / 12 / 12.5 / 13 / 13.5 /
+     14 / 14.5 / 15 / 16 / 17 / 19 / 20px と**18種類**あった。
+     0.5px 違いは並べても差として読めず、揃っていないことだけが伝わる。
+     6段に畳むと、大きさの違いが**役割の違い**として読めるようになる。
+
+     段の選び方は「何を読むか」で決める。大きさで迷ったら**1つ下**へ ──
+     工場の画面は情報量が正義で、大きい字は場所を食うだけのことが多い。
+     ================================================================ */
+  --fs-2xs:10px;    /* 見出しの上の小さな札・単位。読まなくてよいもの */
+  --fs-xs:11px;     /* 表の見出し・添え字・状態のピル */
+  --fs-sm:12px;     /* 表の中身・補足の一文。**いちばん多く使う** */
+  --fs-md:13px;     /* 本文・ボタン・入力欄。既定 */
+  --fs-lg:15px;     /* 数値の主役(寸法・件数)・カードの題 */
+  --fs-xl:19px;     /* 画面の題。1画面に1つだけ */
+
+  /* 行の詰め方。**1か所で決める**ので、密度を変えるのはここだけ */
+  --lh-tight:1.3;   /* 表の行・ピル */
+  --lh:1.55;        /* 本文 */
+
+  /* ================================================================
+     寸法の階段 ── 押すものと、読むものを分ける
+
+     **押すものは 44px を割らない**(設計指針 §1.2 フィッツの法則)。
+     表の行は押せるが「狙って押す的」ではなく、目で追って選ぶものなので、
+     読める範囲で詰めてよい ── **一度に見える行数のほうが効く**。
+     ================================================================ */
+  --hit:44px;           /* 押すものの最小。ボタン・入力欄 */
+  --row-h:26px;         /* 表の行。詰めて件数を稼ぐ */
+  --cell-x:8px;         /* 表の左右の余白。列が多いので広げない */
+  --cell-y:3px;         /* 表の上下の余白 */
+  --pad-card:12px;      /* カードの内側 */
+  --gap:10px;           /* 並べるものの間 */
+  --gap-sm:6px;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --ground:#101820; --surface:#182129; --sunken:#141c23; --raised:#1f2a33;
+    --ink:#e2eaef; --muted:#95a7b2; --faint:#7a8d99;
+    --rule:#28343d; --hairline:#212c34;
+    --accent:#5cc2d4; --accent-soft:#152b33; --accent-line:#2d4d58; --on-accent:#0b1a20;
+    --focus:#5cc2d4;
+    --field-line:#7a8d99;
+
+    /* 帯は明暗どちらでも同じ濃さ。**アプリの顔なので変えない** */
+    --bar-a:#0e2130; --bar-b:#154a5e;
+    --bar-ink:#ffffff; --bar-muted:#a9c6d1; --bar-alert:#ffc4bf; --bar-ok:#8ff0c4;
+    --bar-face:#ffffff12; --bar-face-on:#ffffff22; --bar-edge:#ffffff2b;
+    --bar-focus:#7fe3ea;
+
+    --mat-upper:#f4a0a4; --mat-upper-bg:#141c23; --mat-upper-fill:#9c4653; --mat-upper-line:#eaacb0;
+    --mat-lower:#4bab79; --mat-lower-bg:#141c23; --mat-lower-fill:#2f6b41; --mat-lower-line:#6fc78f;
+    --mat-fill:#e0c264; --mat-fill-fill:#6b551c; --mat-fill-line:#e0c264;
+    --mat-angle:#4fbdb2; --mat-angle-bg:#152726;
+    --mat-pallet:#8fb4f5; --mat-product:#f59e5b;
+    --cut-line:#f2ad7e; --cut-zone:#b26c35;
+    --coded-30:#8fb4f5;   --coded-50:#4bab79;  --coded-100:#c4a2f5;
+    --coded-tiny:#f2909f;  --coded-small:#f0a06a; --coded-other:#5fc0d6;
+    --angle-pallet:#d3a273; --angle-edge:#f4a0a4;
+    --angle-waste:#a8b3c0; --angle-waste-fg:#101720;
+    --angle-bar-1:#8fb4f5; --angle-bar-2:#6fc795; --angle-bar-3:#e0a961;
+    --angle-bar-4:#c4a2f5; --angle-bar-5:#5fc9bb; --angle-bar-6:#f2909f;
+    --angle-bar-fg:#101720;
+    --map-idle:#2f3a49;   --map-idle-fg:#e6ecf3;
+    --map-empty:#1e2632;  --map-empty-fg:#9aa6b4;
+    --map-hit:#9cc4f7;    --map-hit-fg:#0b1220;
+    --map-active:#f0888e; --map-active-fg:#2a0d0f;
+    --map-line:#8894a4;
+
+    --act-nav:#83ae56;     --act-nav-fg:#101720;
+    --act-run:#6a9fee;     --act-run-fg:#101720;
+    --act-print:#da865d;   --act-print-fg:#101720;
+    --act-select:#d38c49;  --act-select-fg:#101720;
+    --act-find:#72be94;
+    --act-danger:#e49093;
+    --act-commit:#e57980;  --act-commit-fg:#101720;
+    --act-idle:#232f37;    --act-idle-fg:#cfe0e7; --act-idle-line:#7a8d99;
+    --act-on:#5ab47b;      --act-on-fg:#101720;
+    --act-fatigue:#b287e1; --act-fatigue-fg:#101720;
+
+    --state-ok:#72be94; --state-warn:#d2a15c; --state-error:#e49093; --state-info:#7faee9;
+    --warn-bg:#331e21; --warn-fg:#eb9a9d;
+    --ok-bg:#16271e;
+    --info-bg:#182634; --info-fg:#7faee9;
+    --shared-bg:#241c33; --shared-fg:#c4a2f5;
+
+    --night-line:#517383;
+    --night-line:#517383;
+  --shadow-sm:0 5px 18px rgb(0 0 0 / 32%);
+    --shadow:0 2px 6px rgb(0 0 0 / 28%), 0 10px 30px -8px rgb(0 0 0 / 50%);
+    --shadow-pop:0 25px 80px rgb(0 0 0 / 62%), 0 4px 12px rgb(0 0 0 / 32%);
+    --scrim:rgb(6 16 22 / 68%);
+  }
+}
+:root[data-theme="dark"]{
+  --ground:#101820; --surface:#182129; --sunken:#141c23; --raised:#1f2a33;
+  --ink:#e2eaef; --muted:#95a7b2; --faint:#7a8d99;
+  --rule:#28343d; --hairline:#212c34;
+  --accent:#5cc2d4; --accent-soft:#152b33; --accent-line:#2d4d58; --on-accent:#0b1a20;
+  --focus:#5cc2d4;
+  --field-line:#7a8d99;
+
+  /* 帯は明暗どちらでも同じ濃さ。**アプリの顔なので変えない** */
+  --bar-a:#0e2130; --bar-b:#154a5e;
+  --bar-ink:#ffffff; --bar-muted:#a9c6d1; --bar-alert:#ffc4bf; --bar-ok:#8ff0c4;
+  --bar-face:#ffffff12; --bar-face-on:#ffffff22; --bar-edge:#ffffff2b;
+  --bar-focus:#7fe3ea;
+
+  --mat-upper:#f4a0a4; --mat-upper-bg:#141c23; --mat-upper-fill:#9c4653; --mat-upper-line:#eaacb0;
+  --mat-lower:#4bab79; --mat-lower-bg:#141c23; --mat-lower-fill:#2f6b41; --mat-lower-line:#6fc78f;
+  --mat-fill:#e0c264; --mat-fill-fill:#6b551c; --mat-fill-line:#e0c264;
+  --mat-angle:#4fbdb2; --mat-angle-bg:#152726;
+  --mat-pallet:#8fb4f5; --mat-product:#f59e5b;
+  --cut-line:#f2ad7e; --cut-zone:#b26c35;
+  --coded-30:#8fb4f5;   --coded-50:#4bab79;  --coded-100:#c4a2f5;
+  --coded-tiny:#f2909f;  --coded-small:#f0a06a; --coded-other:#5fc0d6;
+  --angle-pallet:#d3a273; --angle-edge:#f4a0a4;
+  --angle-waste:#a8b3c0; --angle-waste-fg:#101720;
+  --angle-bar-1:#8fb4f5; --angle-bar-2:#6fc795; --angle-bar-3:#e0a961;
+  --angle-bar-4:#c4a2f5; --angle-bar-5:#5fc9bb; --angle-bar-6:#f2909f;
+  --angle-bar-fg:#101720;
+
+  --map-idle:#2f3a49;   --map-idle-fg:#e6ecf3;
+  --map-empty:#1e2632;  --map-empty-fg:#9aa6b4;
+  --map-hit:#9cc4f7;    --map-hit-fg:#0b1220;
+  --map-active:#f0888e; --map-active-fg:#2a0d0f;
+  --map-line:#8894a4;
+
+  --act-nav:#83ae56;     --act-nav-fg:#101720;
+  --act-run:#6a9fee;     --act-run-fg:#101720;
+  --act-print:#da865d;   --act-print-fg:#101720;
+  --act-select:#d38c49;  --act-select-fg:#101720;
+  --act-find:#72be94;
+  --act-danger:#e49093;
+  --act-commit:#e57980;  --act-commit-fg:#101720;
+  --act-idle:#232f37;    --act-idle-fg:#cfe0e7; --act-idle-line:#7a8d99;
+  --act-on:#5ab47b;      --act-on-fg:#101720;
+  --act-fatigue:#b287e1; --act-fatigue-fg:#101720;
+
+  --state-ok:#72be94; --state-warn:#d2a15c; --state-error:#e49093; --state-info:#7faee9;
+  --warn-bg:#331e21; --warn-fg:#eb9a9d;
+  --ok-bg:#16271e;
+  --info-bg:#182634; --info-fg:#7faee9;
+  --shared-bg:#241c33; --shared-fg:#c4a2f5;
+
+  --night-line:#517383;
+  --shadow-sm:0 5px 18px rgb(0 0 0 / 32%);
+  --shadow:0 2px 6px rgb(0 0 0 / 28%), 0 10px 30px -8px rgb(0 0 0 / 50%);
+  --shadow-pop:0 25px 80px rgb(0 0 0 / 62%), 0 4px 12px rgb(0 0 0 / 32%);
+  --scrim:rgb(6 16 22 / 68%);
+}
+</style>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; display:grid; place-items:center; padding:24px;
+  font-family:var(--sans); color:var(--bar-ink);
+  /* 地は帯と同じ濃紺〜ティール。**光は角から差す**ようにして、
+     真ん中に置いた札が浮いて見えるようにする。中央を明るくすると
+     札と地の境が消え、札が「置いてある」ように見えない */
+  background:
+    radial-gradient(70% 55% at 8% 0%, #ffffff1a 0%, transparent 60%),
+    radial-gradient(60% 50% at 100% 100%,
+      color-mix(in srgb, var(--bar-focus) 34%, transparent) 0%, transparent 58%),
+    radial-gradient(115% 95% at 50% 45%, transparent 34%, #00121c66 100%),
+    linear-gradient(118deg, var(--bar-a) 0%, var(--bar-b) 78%, var(--bar-a) 100%);
+  background-color:var(--bar-a);
+  -webkit-font-smoothing:antialiased;
+}
+/* 地に薄く流れる光。**進んでいる感じ**を地のほうで持たせて、
+   段の表示は事実だけを出せるようにする */
+body::after{
+  content:""; position:fixed; inset:-45%;
+  background:conic-gradient(from 210deg at 50% 50%,
+    transparent 0deg, #ffffff12 70deg, transparent 150deg, #ffffff0a 250deg, transparent 360deg);
+  animation:drift 26s linear infinite; pointer-events:none;
+}
+@keyframes drift{to{transform:rotate(1turn)}}
+
+.boot{
+  position:relative; z-index:1;
+  width:min(560px, 100%);
+  background:var(--bar-face);
+  border:1px solid var(--bar-edge);
+  border-radius:18px;
+  padding:34px 34px 28px;
+  box-shadow:0 24px 70px #00131e5c, inset 0 1px 0 #ffffff1f;
+  backdrop-filter:blur(14px) saturate(120%);
+  -webkit-backdrop-filter:blur(14px) saturate(120%);
+}
+
+/* 名前と版 */
+.brand{display:flex; align-items:center; gap:12px; margin-bottom:26px}
+.logo{
+  flex:0 0 auto; width:42px; height:42px; border-radius:12px;
+  display:grid; place-items:center;
+  background:linear-gradient(150deg,#ffffff2e,#ffffff0d);
+  border:1px solid var(--bar-edge);
+  box-shadow:inset 0 1px 0 #ffffff33;
+}
+.logo svg{width:22px; height:22px; display:block}
+.names{min-width:0}
+.name{
+  margin:0; font-size:19px; font-weight:700; letter-spacing:.02em;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.ver{
+  display:inline-block; margin-top:3px;
+  font-family:var(--mono); font-variant-numeric:tabular-nums;
+  font-size:11px; font-weight:700; letter-spacing:.06em;
+  padding:2px 8px; border-radius:999px;
+  background:var(--bar-face); border:1px solid var(--bar-edge); color:var(--bar-muted);
+}
+
+/* いま何をしているか。**1行で言い切る** */
+.now{display:flex; align-items:baseline; gap:10px; margin:0 0 10px}
+.now b{font-size:15px; font-weight:600}
+.pct{
+  margin-left:auto; font-family:var(--mono); font-variant-numeric:tabular-nums;
+  font-size:12px; color:var(--bar-muted);
+}
+
+/* 進み具合の帯。割合が分からないあいだは往復する */
+.bar{
+  height:5px; border-radius:999px; overflow:hidden; position:relative;
+  background:#ffffff1f;
+}
+.bar i{
+  position:absolute; inset:0 auto 0 0; width:32%; border-radius:999px;
+  background:linear-gradient(90deg, var(--bar-focus), #ffffff);
+  box-shadow:0 0 14px #7fe3ea80;
+  transition:width .45s cubic-bezier(.22,.9,.3,1);
+}
+.bar[data-mode="wait"] i{animation:sweep 1.5s cubic-bezier(.55,0,.35,1) infinite}
+@keyframes sweep{
+  0%{left:-34%; width:34%} 60%{left:100%; width:34%} 100%{left:100%; width:34%}
+}
+
+/* 段。横に4つ。**開く前に全体の長さが見える** */
+.steps{
+  list-style:none; display:grid; grid-template-columns:repeat(4,1fr);
+  gap:8px; margin:22px 0 0; padding:0;
+}
+.steps li{
+  display:flex; flex-direction:column; gap:7px;
+  font-size:11px; color:var(--bar-muted); letter-spacing:.02em;
+}
+.steps li .tick{
+  height:3px; border-radius:999px; background:#ffffff26;
+  transition:background .3s ease;
+}
+.steps li[data-state="done"]{color:var(--bar-ink)}
+.steps li[data-state="done"] .tick{background:var(--bar-ok)}
+.steps li[data-state="active"]{color:var(--bar-ink); font-weight:700}
+.steps li[data-state="active"] .tick{background:var(--bar-focus)}
+.steps li[data-state="error"]{color:var(--bar-alert,#ffc4bf)}
+.steps li[data-state="error"] .tick{background:var(--bar-alert,#ffc4bf)}
+
+/* 待たずに入る道。**主役ではない** */
+.skip{margin:20px 0 0; text-align:right}
+.skip a{
+  display:inline-block; padding:7px 13px; border-radius:999px;
+  color:var(--bar-ink); font-size:12px; text-decoration:none;
+  border:1px solid var(--bar-edge); background:#ffffff0f;
+  transition:background-color .18s ease, color .18s ease, border-color .18s ease;
+}
+.skip a:hover{color:var(--bar-ink); background:var(--bar-face); border-color:var(--bar-edge)}
+.skip a:focus-visible{outline:2px solid var(--bar-focus); outline-offset:2px}
+
+/* 困ったとき */
+.trouble{
+  margin:20px 0 0; padding:14px 16px; border-radius:12px;
+  background:#ffffff1a; border:1px solid var(--bar-edge);
+  border-left:3px solid var(--bar-alert,#ffc4bf);
+  font-size:13px; line-height:1.7;
+}
+.trouble[hidden]{display:none}
+.trouble h2{margin:0 0 4px; font-size:14px; color:var(--bar-alert,#ffc4bf)}
+.trouble p{margin:0}
+.trouble code{
+  font-family:var(--mono); font-size:11px; word-break:break-all;
+  background:#00000033; padding:2px 6px; border-radius:5px;
+}
+
+@media (prefers-reduced-motion:reduce){
+  body::after{animation:none}
+  .bar[data-mode="wait"] i{animation:none; left:0; width:100%}
+  .bar i{transition:none}
+}
+@media (max-width:480px){
+  .boot{padding:26px 22px 22px; border-radius:14px}
+  .steps{grid-template-columns:repeat(2,1fr); gap:10px}
+}
+</style>
+</head>
+<body>
+<main class="boot" role="status" aria-live="polite">
+  <div class="brand">
+    <span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.6 21 7v10l-9 4.4L3 17V7z"/><path d="M3 7l9 4.4L21 7"/><path d="M12 11.4v10"/></svg></span>
+    <span class="names">
+      <h1 class="name">@@DISPLAY_NAME@@</h1>
+      <span class="ver">@@VERSION_LABEL@@</span>
+    </span>
+  </div>
+
+  <p class="now"><b id="nowText">起動しています</b><span class="pct" id="pct"></span></p>
+  <div class="bar" id="bar" data-mode="wait"
+       role="progressbar" aria-label="起動の進み具合"><i id="fill"></i></div>
+
+  <ol class="steps" id="steps"><li data-step="env" data-state="wait"><span class="tick"></span><span>実行環境</span></li><li data-step="prepare" data-state="wait"><span class="tick"></span><span>準備</span></li><li data-step="import" data-state="wait"><span class="tick"></span><span>取り込み</span></li><li data-step="done" data-state="wait"><span class="tick"></span><span>完了</span></li></ol>
+
+  <p class="skip"><a id="skip" href="@@HOME_URL@@">待たずに使い始める ▸</a></p>
+
+  <div class="trouble" id="trouble" hidden>
+    <h2 id="troubleTitle">起動できませんでした</h2>
+    <p id="troubleBody"></p>
+    <p style="margin-top:8px">ログ: <code>%LOCALAPPDATA%\DBViewer\logs\</code></p>
+    <p style="margin-top:10px"><button type="button" id="quit"
+       style="font:inherit;padding:6px 14px;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;cursor:pointer">終了する</button>
+       <span id="quitNote" style="margin-left:8px">この画面を閉じても、しばらくすると自動で終わります。</span></p>
+  </div>
+</main>
+<script>
+/*
+  起動待機画面のふるまい。
+
+  一定秒数の経過では完了扱いにせず、**必ずバックエンドの応答を確かめる**
+  (基盤仕様書 2.2)。さらに app_id を照合して、同じポートに居る別の
+  アプリを自分だと誤認しない(同 2.3)。
+*/
+function bootWatch(opt) {
+  var steps = document.getElementById("steps");
+  var bar = document.getElementById("bar");
+  var fill = document.getElementById("fill");
+  var nowText = document.getElementById("nowText");
+  var pct = document.getElementById("pct");
+  var trouble = document.getElementById("trouble");
+  var misses = 0;
+  var order = ["env", "prepare", "import", "done"];
+
+  document.getElementById("skip").setAttribute("href", opt.home);
+
+  function setStep(name, state) {
+    var li = steps.querySelector('[data-step="' + name + '"]');
+    if (li) li.dataset.state = state;
+  }
+  /** その段まで済み、その段が進行中、という形にまとめて当てる。 */
+  function upto(name) {
+    var at = order.indexOf(name);
+    order.forEach(function (key, i) {
+      setStep(key, i < at ? "done" : (i === at ? "active" : "wait"));
+    });
+  }
+  function progress(value) {
+    if (value === null) { bar.setAttribute("data-mode", "wait"); pct.textContent = ""; return; }
+    bar.setAttribute("data-mode", "run");
+    fill.style.left = "0";
+    fill.style.width = Math.max(4, Math.min(100, value)) + "%";
+    bar.setAttribute("aria-valuenow", String(Math.round(value)));
+    pct.textContent = Math.round(value) + "%";
+  }
+  function fail(title, body) {
+    document.getElementById("troubleTitle").textContent = title;
+    document.getElementById("troubleBody").textContent = body;
+    trouble.hidden = false;
+    var active = steps.querySelector('[data-state="active"]');
+    if (active) active.dataset.state = "error";
+    bar.setAttribute("data-mode", "run");
+    fill.style.width = "100%";
+    fill.style.background = "var(--bar-alert, #ffc4bf)";
+  }
+
+  upto("prepare");
+
+  // 起動に失敗したあとも、数秒ごとに問い合わせる(= 画面がまだ見ている)。
+  // 閉じれば途絶えて、サーバが自分で終わる(Python を残さない)
+  function beat() {
+    fetch("/api/health", { cache: "no-store" }).catch(function () {}).then(function () {
+      setTimeout(beat, 5000);
+    });
+  }
+  document.getElementById("quit").addEventListener("click", function () {
+    var note = document.getElementById("quitNote");
+    fetch("/api/shutdown", { method: "POST", cache: "no-store",
+                             headers: { "Content-Type": "application/json", "X-Tool-Token": opt.token },
+                             body: "{}" })
+      .then(function (res) { return res.json().catch(function () { return {}; }); })
+      .then(function (body) {
+        note.textContent = body.stopped ? "終了しました。この画面は閉じてかまいません。"
+                                        : (body.message || "終了できませんでした。stop.bat を実行してください。");
+        if (body.stopped) document.getElementById("quit").disabled = true;
+      })
+      .catch(function () { note.textContent = "終了しました。この画面は閉じてかまいません。"; });
+  });
+
+  function poll() {
+    fetch("/api/health", { cache: "no-store" }).then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    }).then(function (health) {
+      if (health.app_id !== opt.appId) {
+        fail("別のアプリが同じポートを使っています",
+             "期待した " + opt.appId + " ではなく " + health.app_id + " が応答しました。");
+        return;
+      }
+      misses = 0;
+
+      if (health.startup_error) { fail("起動できませんでした", health.startup_error); setTimeout(beat, 5000); return; }
+      if (health.ready) {
+        order.forEach(function (k) { setStep(k, "done"); });
+        nowText.textContent = "起動しました";
+        progress(100);
+        location.replace("/?t=" + encodeURIComponent(opt.token));
+        return;
+      }
+
+      // **文言はサーバが持っている**ので写すだけ。組み立て直さない
+      if (health.job) {
+        upto("import");
+        nowText.textContent = health.job.message || health.job.label || "取り込み中";
+        progress(typeof health.job.pct === "number" ? health.job.pct : null);
+      } else {
+        upto(health.stage_key || "prepare");
+        nowText.textContent = health.stage || "起動しています";
+        progress(null);
+      }
+      setTimeout(poll, opt.pollMs);
+    }).catch(function () {
+      // 起動直後は数回失敗して当たり前。続くようなら理由を出す
+      if (++misses >= 25) {
+        fail("バックエンドに接続できません",
+             "起動処理が終わらないか、途中で停止した可能性があります。");
+        return;
+      }
+      setTimeout(poll, opt.pollMs);
+    });
+  }
+  poll();
+}
+</script>
+<script>
+bootWatch({
+  pollMs: @@POLL_MS@@,
+  appId: "@@APP_ID@@",
+  token: "@@TOKEN@@",
+  home: "@@HOME_URL@@"
+});
+</script>
+</body>
+</html>

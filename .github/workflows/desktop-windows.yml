@@ -38,17 +38,27 @@ jobs:
           python -m pip install playwright
           python -m playwright install chromium
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+            rs
+
+      # Rust 版(移行中。docs/Rust移行設計.md)。組み立てて試験を流し、Python の試験の中の差分試験
+      # (tests/test_rust_parity.py)が Python 版と並べて比べる
+      - name: Rust 版の試験と組み立て
+        working-directory: rs
+        run: |
+          cargo test -- --test-threads=1
+          cargo build
+
       - name: Python の試験
         env:
           PYTHONIOENCODING: utf-8
         # 落ちた試験は注釈(API で読める)にも出す
         run: python .github/ci_test_report.py
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Rust の試験
         working-directory: src-tauri

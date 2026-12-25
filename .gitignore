@@ -19,3 +19,6 @@ src-tauri/gen/
 .claude/state/
 .claude/settings.local.json
 dbviewer_startup_error.html
+
+# Rust 版(移行中)の組み立て物
+rs/target/

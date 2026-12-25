@@ -4,7 +4,7 @@
 > 進めたら更新する(作業目的・未完了・次にすることを最新に)。
 
 ## 作業目的
-**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。決めてほしいこと 4 つの返事待ち → 返事が来たら R0 から。
+**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0 済**(rs/ に Rust 版の土台、差分試験 tests/test_rust_parity.py)。次は R1(DB 接続・一覧・health の db まわり)。
 以前から: DBビューア(VBA の汎用システムを Python Web に移植したもの)の改修と不具合修正。
 ブランチ `claude/practical-faraday-uaqid6` に push(PR は頼まれたときだけ)。最新は 0.47.0。
 
@@ -16,10 +16,12 @@
 - `/api/list/value` が無い行で空を返す件: 保留(利用者の判断待ち)
 
 ## 次にすること
-- Rust 移行: 利用者の返事(窓とブラウザ版を 1 exe で切替/試験を Rust+Node へ/Parquet の使い道/cscript を残す)を待って R0 を始める
+- Rust 移行 R1: rusqlite で shared_db(FORMAT・VBADATE)・settings_tables・simple_table の読む側・/api/list/data を移し、差分試験を足す
 - 0.46.3 を入れてもらい、足して開く・状態を再確認が終わるか確かめてもらう。消えた設定は配布設定の読み込み直しか、選び直しで戻す
 
 ## 重要な決まり・決定
+- Rust 移行: Python 版と Rust 版を並べて同じ答えかを比べる(tests/test_rust_parity.py)。違いは勝手に決めず Python に合わせる。rs/assets/boot.html は Python の待機画面から作る(差分試験が古さを見張る)
+- 新しいコンテナでは: pip install -r requirements.txt(--ignore-installed blinker)と playwright、git update-index --assume-unchanged Start.vbs start.bat stop.bat
 - 返事は日本語。ライン PC には標準ライブラリ + Flask + waitress だけ(Playwright は試験と CI だけ)
 - Access は cscript→VBScript→ADODB→ACE。.accdb・アップロードされた sqlite はコミットしない。パスワードは記録しない
 - コミットは `git -c user.name="Claude" -c user.email="noreply@anthropic.com" commit`、明示したパスだけ add(-A は使わない)

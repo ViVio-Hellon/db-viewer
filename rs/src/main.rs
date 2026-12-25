@@ -1,0 +1,146 @@
+//! DBビューア(Rust 版)の入口。Python 版 `start_app.py` の起動の流れ(R0 ぶん):
+//!   1. ロックを取る(取れなければ、動いている 1 つ目に合流するか掃除して取り直す)
+//!   2. ブラウザ版とデスクトップ版の同時起動の錠
+//!   3. ポートを選んで待ち受け → ロックを書く → ブラウザを開く(`--no-browser` なら URL を出すだけ)
+//!   4. `/api/shutdown` か Ctrl+C で終わる。終わるときに自分のロックを消す
+
+mod app_config;
+mod launch_guard;
+mod logging;
+mod paths;
+mod procinfo;
+mod user_settings;
+mod web;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        logging::warn("launcher", &format!("ブラウザを開けませんでした: {e}"));
+    }
+}
+
+/// 起動できない理由を必ず見せる(Windows はメッセージの窓。0.46.6 と同じ)。
+fn report_failure(message: &str, open: bool) {
+    eprintln!("\n[エラー] {message}");
+    logging::error("launcher", &format!("起動に失敗: {message}"));
+    #[cfg(windows)]
+    if open {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_TOPMOST};
+        let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), w(message).as_ptr(), w("DBビューア - 起動できませんでした").as_ptr(), MB_ICONERROR | MB_TOPMOST);
+        }
+    }
+    let _ = open;
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let open = !args.iter().any(|a| a == "--no-browser");
+    std::process::exit(run(open).await);
+}
+
+async fn run(open: bool) -> i32 {
+    let conf = app_config::AppConfig::load();
+    conf.ensure_local_dirs();
+    logging::init(conf.local_dir("logs"));
+    logging::info("launcher", &"=".repeat(60));
+    logging::info("launcher", &format!("起動: mode=main pid={}", std::process::id()));
+    logging::info("launcher", &format!("実行ファイル: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+    logging::info("launcher", &format!("アプリ本体: {}", app_config::app_root().display()));
+    logging::info("launcher", &format!("ローカル領域: {}", conf.local_root().display()));
+    if !conf.load_error.is_empty() {
+        logging::warn("app_config", &conf.load_error);
+    }
+    let settings = user_settings::UserSettings::new(conf.user_config_path());
+    let log_state = logging::apply_settings(&settings.get_str("log_dir"), &app_config::app_root());
+    if !log_state.problem.is_empty() {
+        logging::warn("logging_utils", &format!("記録の置き場所に書けません: {}", log_state.problem));
+    }
+
+    // --- 多重起動の判定 ---
+    let guard = launch_guard::Guard::new(conf.clone());
+    while !guard.try_acquire() {
+        let g = tokio::task::block_in_place(|| guard.check_existing());
+        if !g.should_start {
+            logging::info("launcher", &format!("既存のインスタンスに合流します: {}", g.url));
+            println!("すでに起動しています。ブラウザを開きます: {}", g.url);
+            if open {
+                open_browser(&g.url);
+            }
+            return 0;
+        }
+        logging::info("launcher", &format!("多重起動の判定: {}", g.reason));
+    }
+
+    let _app_lock = match guard.hold_app_lock("browser") {
+        Ok(f) => f,
+        Err(msg) => {
+            guard.remove_lock();
+            report_failure(&msg, open);
+            return 1;
+        }
+    };
+
+    let Some(port) = guard.pick_port() else {
+        guard.remove_lock();
+        report_failure(&format!("使えるポートがありません(試した番号: {:?})", conf.port_candidates()), open);
+        return 1;
+    };
+    let listener = match tokio::net::TcpListener::bind((conf.host().as_str(), port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            guard.remove_lock();
+            report_failure(&format!("サーバを起動できませんでした: {e}"), open);
+            return 1;
+        }
+    };
+
+    let token = web::new_token();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let state = web::build_state(conf.clone(), token.clone(), port, settings, notify.clone());
+    let app = web::router(state.clone());
+    let url = format!("http://{}:{port}/?t={token}", conf.host());
+    logging::info("server", &format!("待ち受け開始: {url} (mode=main)"));
+    guard.write_lock(port, &token);
+
+    // R0 は重い初期化が無いので、すぐ準備できた扱い(R1 以降で DB の確かめなどを足す)
+    state.ready.store(true, Ordering::SeqCst);
+    *state.stage.lock().unwrap() = ("起動完了".into(), "done".into());
+    logging::info("server", "準備状態: ready=True stage=起動完了");
+
+    if open {
+        logging::info("launcher", &format!("ブラウザを開きます: {url}"));
+        open_browser(&url);
+    } else {
+        println!("起動しました: {url}");
+    }
+
+    let stop = notify.clone();
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = stop.notified() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+        })
+        .await;
+    guard.release_own_lock();
+    match served {
+        Ok(()) => {
+            logging::info("launcher", "終了しました: mode=main");
+            0
+        }
+        Err(e) => {
+            logging::error("launcher", &format!("サーバが止まりました: {e}"));
+            1
+        }
+    }
+}
