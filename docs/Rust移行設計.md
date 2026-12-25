@@ -1,0 +1,115 @@
+# Python → Rust 全面移行 設計(案)
+
+作成: 2026-12-25 / 対象: DBビューア 0.47.0(ブランチ claude/practical-faraday-uaqid6)
+
+## 1. 目的と完了条件(依頼どおり)
+- Python ランタイム・Flask への依存をなくし、Rust でコンパイルした Windows の EXE 1 つで動かす。
+- EXE からブラウザ画面を起動できる。既存機能はすべて動く。既存の SQLite はそのまま使える。オフラインで動く。
+- 禁止: 機能の簡略化・テストの省略・起動確認だけで完了とすること・既存データの初期化・Python と Rust の混在を最終成果物に残すこと。
+
+## 2. いまの構成(調査結果)
+| 区分 | 規模 | 中身 |
+|---|---|---|
+| Python 本体 | 約 21,700 行・約 75 ファイル | Flask(画面と API 82 本)、waitress、業務ロジック(dbviewer/) |
+| 画面(残す資産) | HTML 6・JS 約 6,100 行・CSS 4 | Jinja2 テンプレート(if/for/block/extends/macro/set だけの単純な使い方) |
+| Rust(既存) | 約 1,060 行 | デスクトップ版の外枠(Tauri)。いまは Python を子プロセスで起こしている |
+| VBScript | 2 本 + 起動用 | Access 取り込み(ADODB→ACE)・Excel/Word の PDF 化(COM)。**Python ではない**(Windows 標準の cscript) |
+| 起動 | Start.vbs / start.bat / stop.bat | python を起こす |
+| 依存 | Flask・waitress だけ | ほかは Python 標準ライブラリ |
+| 試験 | Python unittest 364 件 + Playwright(画面) | Windows CI(GitHub Actions)で exe の起動確認まで |
+
+### 機能の一覧(移行の単位)
+| # | 機能 | 主な Python 部品 | API |
+|---|---|---|---|
+| F1 | 起動・多重起動・停止・自動終了・待機画面 | start_app, launch_guard, process_manager, server, boot_server, boot_screen, idle_exit | /api/health, /api/alive, /api/shutdown |
+| F2 | 設定の保存(この PC) | app_config, config, user_settings(隣に書いて差し替え) | — |
+| F3 | 記録(ログ・なぜなぜ・エラー一覧) | logging_utils, trace, why_sheet, presenters/log_view | /api/log/* |
+| F4 | DB 接続・表の決まり | shared_db(FORMAT・VBADATE 関数), settings_tables, session_setup | — |
+| F5 | 一覧(表示・並べ替え・絞り込み・列の設定) | simple_table, grid_data, list routes | /api/list/* |
+| F6 | 行の新規・修正・削除・マスの直接編集・履歴 | simple_table, cell_edit, history, numbering, input_types | /api/list/row-*, cell |
+| F7 | かんたん設定・見えない文字の点検/取り除き | easy_setup, char_check | /api/easy/* |
+| F8 | 権限・ログイン・管理者パスワード | auth, access_rights, admin_password, access_log | /api/login, /api/easy/access/* |
+| F9 | 設定ファイル・接続先の登録・配布設定 | settings_file, distribution, db_files, dbswitch | /api/settings/*, /api/dist/* |
+| F10 | ファイルを探す・開く・プレビュー | simple_table.resolve, local_paths, ref_base, files routes, office_preview, office_bridge(cscript) | /api/file/* |
+| F11 | 出力(CSV cp932/UTF-8・xlsx)・印刷 | table_browse, export, printing, vendor/xlsx_writer | /api/export/* |
+| F12 | 帳票(REPORT。VBA 実出力と 0 差で照合済み) | reports/* | /api/report/* |
+| F13 | 表を持ってくる・入れ替える・Access 取り込み・長時間処理 | table_bring, source_db, accdb_bridge(cscript), jobs, sqlite_toolkit | /api/settings/bring*, accdb-import, /api/jobs |
+| F14 | VBA 版の道(レコード画面・帳票の SQL) | records, sql_builder, editing, filters, choices, vba_compat, record routes | /api/record/* |
+| F15 | 列の追加・表の削除 | master_admin | /api/list/add-column, drop-table |
+| F16 | デスクトップ版(窓) | src-tauri(Rust)+ bridge.py | — |
+| F17 | 配布物づくり | scripts/make_dist.py, make_shortcuts.vbs | — |
+
+## 3. 移行後の構成
+```
+DBViewer.exe(Rust、1 つ)
+ ├─ Web サーバ: Axum(127.0.0.1:8790〜8793。いまと同じ)
+ ├─ 画面: minijinja(Jinja2 と同じ書き方)で既存テンプレートをそのまま描く。JS/CSS は exe に埋め込み
+ ├─ SQLite: rusqlite(bundled = SQLite を exe に内蔵。DLL 不要)。FORMAT・VBADATE を同じ動きで登録
+ ├─ 起動の形: 引数なし → ブラウザ版(ブラウザを開く) / --desktop → 窓(Tauri + WebView2)
+ ├─ 外部連携: cscript.exe + 既存の VBScript(Access 取り込み・PDF 化)を Rust から起こす(いまと同じ)
+ └─ 設定・ログ・控え: いまと同じ場所・同じ書式(user_config.json・jsonl・控えのファイル名)
+Start.vbs / start.bat / stop.bat → DBViewer.exe を起こすだけに書き換え(CP932+CRLF は守る)
+```
+
+### Python の部品 → Rust の置き換え
+| Python | Rust |
+|---|---|
+| Flask / waitress | axum + tokio |
+| Jinja2 | minijinja(テンプレートは原則そのまま) |
+| sqlite3 | rusqlite(bundled)。backup API・URI(file:////サーバ/…)・create_function も同じに |
+| json / csv | serde_json / csv |
+| cp932(Shift_JIS) | encoding_rs |
+| unicodedata NFKC・casefold | unicode-normalization + 小文字化(同じ結果になるか試験で確かめる) |
+| re(後読み 2 か所) | regex + fancy-regex(後読みの所だけ) |
+| xlsx を書く(vendor) | rust_xlsxwriter |
+| xlsx を読む(プレビュー) | calamine |
+| subprocess(cscript・tasklist) | std::process::Command |
+| ctypes(プロセス・起動時刻・窓) | windows-sys |
+| threading / 長時間処理 | tokio + spawn_blocking |
+| Parquet(依頼にある「必要に応じて」) | arrow / parquet(使い道が決まってから) |
+
+## 4. 動きを変えないための確かめ方
+1. **並べて比べる(差分試験)**: 移行の途中は、同じ試験用 DB に対して Python 版と Rust 版の両方へ同じ要求を送り、
+   返す JSON・作るファイル・DB の中身が同じかを比べる。既存の試験 364 件の要求をそのまま再生する。
+2. **画面の試験**: いまの Playwright の試験を Rust 版に向けて流す(画面の動きが同じこと)。
+3. **帳票のゴールデン**: VBA の実出力(319 件)との 0 差の照合を Rust 版でも行う。
+4. **Windows CI**: Python を入れない手順で exe を作り、Python が無い状態で起動・操作まで確かめる。
+5. 最後に試験を Rust(cargo test)と JS(Playwright を Node で)に移し、Python の試験を取り除く。
+
+## 5. 工程(機能単位で置き換える)
+| 段 | 中身 | 完了の印 |
+|---|---|---|
+| R0 | 土台: Rust のワークスペース、設定(F2)、ログの書式(F3 の書く側)、起動・多重起動・ポート(F1)、Axum、テンプレート、静的ファイル、合言葉(トークン)の確かめ | 待機画面と一覧の画面の骨組みが Rust で出る |
+| R1 | 読む: DB 接続(F4)、一覧(F5)、health | 一覧の差分試験が全部同じ |
+| R2 | 書く: 行・マス・履歴・採番・入力の確かめ(F6)、列の追加・表の削除(F15) | 書く系の差分試験が同じ、DB の中身も同じ |
+| R3 | 設定: かんたん設定・見えない文字(F7)、権限(F8)、設定ファイル・接続先・配布(F9) | 設定画面の試験が同じ |
+| R4 | ファイル: 探す・開く・プレビュー(F10)、cscript 連携 | ファイル系の試験が同じ(Windows の CI でも) |
+| R5 | 出力・印刷・帳票(F11・F12) | 帳票の 0 差、CSV/xlsx がバイト単位で同じか同じ中身 |
+| R6 | 表を持ってくる・Access 取り込み・長時間処理(F13) | 取り込みの試験が同じ |
+| R7 | VBA 版の道(F14) | レコード画面の試験が同じ |
+| R8 | 記録を読む側(なぜなぜ・エラー一覧・前の場所のログ)(F3) | ログの画面の試験が同じ |
+| R9 | デスクトップ版を Rust の中だけで(F16)、停止・起動用ファイル、配布物づくり(F17) | exe 1 つで窓もブラウザ版も動く |
+| R10 | 試験を Rust/JS に移す、Python を取り除く、Python 無しの PC 相当で確認 | 完了条件をすべて満たす |
+
+段ごとに push し、Windows の CI を通してから次へ進む。途中の段でも、利用者の PC では今の Python 版を使い続けられる
+(Rust 版が全部そろうまで、配布物は切り替えない)。
+
+## 6. 気をつける所(いまの不具合の積み上げを落とさない)
+- 共有フォルダ: URI は file:////サーバ/…(取り込みで現場で踏んだ)。届かないときは「無い」扱い(0.46.2)。
+- 設定ファイル: 隣に書いて差し替え・.bak(0.46.3)。
+- 起動・停止: PID と起動時刻の照合(0.44.0)、スリープ復帰の時計(0.35.0)、同時起動の錠、デスクトップ版の印。
+- ファイル探し: 全角半角・PC 名の補い・文字列で探す・8 階層・見えない文字(0.23〜0.43)。
+- 数を丸めない(0.5.1)。Python の数の文字にし方(repr)と Rust で違いが出やすい → 差分試験で確かめる。
+- 文字: cp932 の出力、NFKC、日本語の並び(コードポイント順)。
+- Store 版 Python の振り替えは Rust の exe では起きない(良くなる点)。
+
+## 7. 決めてほしいこと
+1. デスクトップ版(窓)とブラウザ版を、1 つの exe の起動の仕方で切り替える形でよいか。
+2. 最終的な試験を Rust(cargo test)と Node の Playwright に移し、Python の試験は取り除いてよいか。
+3. Parquet の使い道(例: 出力の形式に Parquet を足す)。決まらなければ今回は入れず、入れられる作りにだけしておく。
+4. Access 取り込みと PDF 化は、いまと同じく Windows 標準の cscript + VBScript を Rust から起こす形でよいか
+   (Python ではない。Rust だけで Access を読む手段は実用的でない)。
+
+## 8. 見込み
+置き換える Python は約 21,700 行。段ごとに数回のやり取りで進め、全部で R0〜R10 の 11 段。
+途中で見つけた「いまの動き」の疑問は、勝手に変えずに書き出して確認する。
