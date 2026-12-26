@@ -20,6 +20,7 @@
 - 0.46.3 を入れてもらい、足して開く・状態を再確認が終わるか確かめてもらう。消えた設定は配布設定の読み込み直しか、選び直しで戻す
 
 ## 重要な決まり・決定
+- **12/26 の指示**: R7・R8 は計画どおり進める(全機能を Rust へ移す方針は変わらない)。**R8 が終わっても R9 に自動で入らない**(R9 の前にランチャー連携の追加指示が来る)。固定ポート 8790〜8793 と「引数なし＝ブラウザ版・--desktop＝窓」は**これ以上作り込まない**(R9 で「引数なし＝窓・--browser＝ブラウザ版・ポートは OS が割り当て」に変わる)。ログに合言葉付き URL を書かない(済: main.rs の url_for_log)
 - Windows 向けの確かめ: apt-get install -y gcc-mingw-w64-x86-64 のあと cd rs && cargo check --target x86_64-pc-windows-gnu
 - Rust 移行: Python 版と Rust 版を並べて同じ答えかを比べる(tests/test_rust_parity.py)。違いは勝手に決めず Python に合わせる。rs/assets/boot.html は Python の待機画面から作る(差分試験が古さを見張る)
 - 新しいコンテナでは: pip install -r requirements.txt(--ignore-installed blinker)と playwright、git update-index --assume-unchanged Start.vbs start.bat stop.bat

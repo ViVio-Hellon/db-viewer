@@ -78,7 +78,7 @@ class _Server:
                 self.output.append(line.rstrip())
                 del self.output[:-300]
                 for mark in ("起動しました:", "待ち受け開始:"):
-                    if mark in line and not found:
+                    if mark in line and "t=" in line and not found:     # Rust はログに合言葉を書かない
                         found.append(line.split(mark)[1].split()[0].strip())
                         ready.set()
             ready.set()
@@ -270,7 +270,8 @@ class RustParityR0Test(unittest.TestCase):
         self.assertEqual(len(logs), 1, logs)
         self.assertIn("_NLM-NGY-240638_", logs[0].name)
         line = next(l for l in logs[0].read_text(encoding="utf-8").splitlines() if "待ち受け開始" in l)
-        self.assertRegex(line, r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \| dbviewer\.server \| INFO \| 待ち受け開始: http://127\.0\.0\.1:\d+/\?t=")
+        self.assertRegex(line, r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \| dbviewer\.server \| INFO \| 待ち受け開始: http://127\.0\.0\.1:\d+/ \(mode=main\)$")
+        self.assertNotIn(self.rs.token, "\n".join(l.read_text(encoding="utf-8") for l in logs))   # 合言葉はログに書かない
 
 
 

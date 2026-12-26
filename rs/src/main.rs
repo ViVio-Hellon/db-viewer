@@ -49,6 +49,11 @@ mod web;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// ログに書く URL(「?」以降の合言葉は書かない)。
+fn url_for_log(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
 fn open_browser(url: &str) {
     #[cfg(windows)]
     let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
@@ -72,6 +77,15 @@ fn report_failure(message: &str, open: bool) {
         }
     }
     let _ = open;
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn token_is_not_logged() {
+        assert_eq!(super::url_for_log("http://127.0.0.1:5000/?t=abc"), "http://127.0.0.1:5000/");
+        assert_eq!(super::url_for_log("http://127.0.0.1:5000/"), "http://127.0.0.1:5000/");
+    }
 }
 
 #[tokio::main]
@@ -155,7 +169,7 @@ async fn run(open: bool) -> i32 {
     while !guard.try_acquire() {
         let g = tokio::task::block_in_place(|| guard.check_existing());
         if !g.should_start {
-            logging::info("launcher", &format!("既存のインスタンスに合流します: {}", g.url));
+            logging::info("launcher", &format!("既存のインスタンスに合流します: {}", url_for_log(&g.url)));
             println!("すでに起動しています。ブラウザを開きます: {}", g.url);
             if open {
                 open_browser(&g.url);
@@ -194,7 +208,7 @@ async fn run(open: bool) -> i32 {
     start_records(&state, &log_state);
     let app = web::router(state.clone());
     let url = format!("http://{}:{port}/?t={token}", conf.host());
-    logging::info("server", &format!("待ち受け開始: {url} (mode=main)"));
+    logging::info("server", &format!("待ち受け開始: {} (mode=main)", url_for_log(&url)));
     guard.write_lock(port, &token);
 
     // 重い初期化(Python `_initialize`)
@@ -227,7 +241,7 @@ async fn run(open: bool) -> i32 {
     logging::info("server", "準備状態: ready=True stage=起動完了");
 
     if open {
-        logging::info("launcher", &format!("ブラウザを開きます: {url}"));
+        logging::info("launcher", &format!("ブラウザを開きます: {}", url_for_log(&url)));
         open_browser(&url);
     } else {
         println!("起動しました: {url}");
