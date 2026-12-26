@@ -6,7 +6,11 @@
 
 mod access;
 mod db_files;
+mod accdb;
 mod difflib;
+mod import_diag;
+mod source_db;
+mod table_bring;
 mod export;
 mod printing;
 mod reports;
@@ -72,6 +76,26 @@ fn report_failure(message: &str, open: bool) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // dbviewer import-accdb <元(.accdb か TSV のフォルダ)> <先(.sqlite3)>
+    // (Python `python -m dbviewer.accdb_bridge.importer <src> <target>` と同じ。保守用)
+    if args.first().map(String::as_str) == Some("import-accdb") && args.len() == 3 {
+        let (src, dst) = (std::path::PathBuf::from(&args[1]), std::path::PathBuf::from(&args[2]));
+        let say = |p: i64, m: &str| println!("{p} {m}");
+        let r = if src.is_dir() { accdb::import_tsv_dir(&src, &dst, Some(&say)) } else { accdb::import_accdb(&src, &dst, Some(&say)) };
+        match r {
+            Ok(res) => {
+                println!("{}", res.summary());
+                for w in &res.warnings {
+                    println!("! {w}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let open = !args.iter().any(|a| a == "--no-browser");
     std::process::exit(run(open).await);
 }
@@ -219,6 +243,8 @@ async fn run(open: bool) -> i32 {
         .await;
     // 終わるときの片付け: プレビューで起こして残った隠れた Excel・Word を止める(Python `tidy_children`)
     office_bridge::cleanup_leftovers("launcher");
+    // 取り込み元の写し(手元の一時フォルダ)を消す(Python は atexit で消す)
+    source_db::remove_copies();
     guard.release_own_lock();
     match served {
         Ok(()) => {

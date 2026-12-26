@@ -474,6 +474,7 @@ def _mask_dirs(srv, text):
     for path, mark in ((srv.dir, "<dir>"), (srv.dir.parent, "<side>")):
         forms = {str(path), str(path.resolve())}
         forms |= {os.path.normcase(f) for f in forms}        # Windows は小文字の形も(かんたん設定の DB の列)
+        forms |= {urllib.parse.quote(f, safe=safe) for f in forms for safe in ("", "/")}   # 要求の URL に入った形
         for form in sorted(forms, key=len, reverse=True):
             text = text.replace(json.dumps(form)[1:-1], mark).replace(form, mark)
     return text
@@ -1352,7 +1353,7 @@ class RustParityR5aTest(_TwinBase):
             runpy.run_path(str(gen), run_name="__main__")
         finally:
             os.chdir(cwd)
-        for name in ("cp932_encode.bin", "print_page.html", "print_report.css", "print_view.css"):
+        for name in ("cp932_encode.bin", "cp932_decode.bin", "print_page.html", "print_report.css", "print_view.css"):
             self.assertEqual((tmp / "rs" / "assets" / name).read_bytes(), (ROOT / "rs" / "assets" / name).read_bytes().replace(b"\r\n", b"\n")
                              if not name.endswith(".bin") else (ROOT / "rs" / "assets" / name).read_bytes(),
                              f"rs/assets/{name} を作り直してください(python rs/assets/gen_r5.py)")
@@ -1522,6 +1523,173 @@ class RustParityR5bTest(_TwinBase):
             self.set_report(text)
             self.report_both({})
             self.report_both({"keys": ["1", "2", "3"]})
+
+
+# ----------------------------------------------------------------------
+# R6a: 表を持ってくる・入れ替える(取り込み元を読む部品・Access の変換部品)
+# ----------------------------------------------------------------------
+def _bring_source(path: Path, *, cp932: bool = False) -> None:
+    """持ってくる元の .sqlite3(新しい表・もうある表・列が消えた表・ID・文字化け・索引・内部の表)。"""
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(path)) as c, c:
+        if cp932:
+            c.execute("CREATE TABLE 品目 (コード TEXT, 名前 TEXT)")
+            for i, name in enumerate(("上蓋", "梱包保護材", "ﾊﾝﾏｰ", "①番", "髙橋")):
+                c.execute("INSERT INTO 品目 VALUES (?, CAST(? AS TEXT))", (f"A{i}", name.encode("cp932")))
+            c.execute("INSERT INTO 品目 VALUES ('壊れ', CAST(x'82a0ff' AS TEXT))")
+            return
+        c.execute("CREATE TABLE 新しい表 (番号 INTEGER PRIMARY KEY, 名前 TEXT, 数 REAL, 塊 BLOB, 日付)")
+        c.executemany("INSERT INTO 新しい表 VALUES (?,?,?,?,?)",
+                      [(1, "上蓋", 1.5, b"\x00\x01", "2024/1/2"), (2, None, None, None, None), (3, "全角１２３", -2.0, b"", 7)])
+        c.execute("CREATE INDEX ix_新しい表_名前 ON 新しい表 (名前)")
+        c.execute("CREATE TABLE 二つめ (a TEXT, b TEXT)")
+        c.execute("INSERT INTO 二つめ VALUES ('x', 'y')")
+        c.execute("CREATE TABLE 化けた表 (名前 TEXT)")
+        c.execute("INSERT INTO 化けた表 VALUES ('ab\ufffdc'), ('ok')")
+        c.execute("CREATE TABLE MSysObjects (x TEXT)")
+        c.execute("CREATE TABLE タイプ (タイプ TEXT, 名前 TEXT, 足した列 INTEGER)")
+        c.executemany("INSERT INTO タイプ VALUES (?,?,?)", [("新1", "名1", 1), ("新2", "名2", 2)])
+        c.execute("CREATE TABLE フィルタ_設定 (項目名 TEXT)")
+        c.execute("INSERT INTO フィルタ_設定 VALUES ('作り直す')")
+        c.execute("CREATE INDEX ix_設定 ON フィルタ_設定 (項目名)")
+        c.execute("CREATE TABLE ID (ID TEXT, PASS TEXT)")
+        c.execute("CREATE TABLE 作業標準管理 (管理番号 INTEGER)")
+        c.execute("CREATE TABLE ツールで足した表 (表 TEXT)")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR6aTest(_TwinBase):
+    @classmethod
+    def _extra(cls, side, db):
+        _bring_source(side / "持ってくる元.sqlite3")
+        _bring_source(side / "CP932の元.sqlite3", cp932=True)
+        (side / "中身が別.db").write_bytes(b"not sqlite at all")
+        (side / "偽物.accdb").write_bytes(b"\x00\x01\x00\x00Standard ACE DB")
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(db)) as c, c:          # 試験用の DB の列の足りない記録の表は外す(本物は持ってくるときに作る)
+            c.execute("DROP TABLE ツールで足した表")
+        return {}
+
+    def diag_of(self, srv):
+        out = []
+        for f in sorted((srv.dir / "logs" / "dbviewer").glob("*取り込み診断*.log")):
+            out.append(re.sub(r"^\d\d:\d\d:\d\d ", "<t> ", f.read_text(encoding="utf-8"), flags=re.M))
+        return [_STAMP.sub("<stamp>", _mask_dirs(srv, t)) for t in out]
+
+    def upload_both(self, name, data, field="file"):
+        import uuid as _uuid
+        got = []
+        for srv in (self.py, self.rs):
+            b = _uuid.uuid4().hex
+            body = (f"--{b}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\n"
+                    "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8") + data + f"\r\n--{b}--\r\n".encode()
+            req = urllib.request.Request(srv.base + "/api/settings/table-bring/upload", data=body, method="POST",
+                                         headers={"X-Tool-Token": srv.token, "Content-Type": f"multipart/form-data; boundary={b}"})
+            try:
+                with _LOCAL.open(req, timeout=20) as res:
+                    st, raw = res.status, res.read()
+            except urllib.error.HTTPError as e:
+                st, raw = e.code, e.read()
+            got.append((st, self._norm(srv, json.loads(raw.decode("utf-8")))))
+        self.assertEqual(got[0], got[1], name)
+        return got[0]
+
+    def test_1_plan_bring_refresh(self):
+        src = lambda name: (lambda srv: "/api/settings/table-bring/plan?path=" + _q(str(srv.dir.parent / name)))
+        body = lambda name, tables: (lambda srv: {"path": str(srv.dir.parent / name), "tables": tables})
+        self.get_both("/api/settings/table-bring/plan")
+        self.get_both("/api/settings/table-bring/plan?path=" + _q("/無い/場所.sqlite3"))
+        for name in ("持ってくる元.sqlite3", "CP932の元.sqlite3", "中身が別.db", "作業標準管理システム.sqlite3"):
+            self.get_both(src(name))
+        if os.name != "nt":
+            self.get_both(src("偽物.accdb"))
+        S = "持ってくる元.sqlite3"
+        for b in ({}, {"tables": "x"}, {"path": None, "tables": []}, body(S, []), body(S, [""]), body(S, ["MSysObjects"]),
+                  body(S, ["無い表"]), body(S, ["タイプ"]), body("無い.sqlite3", ["x"]), body("作業標準管理システム.sqlite3", ["x"])):
+            self.both("/api/settings/table-bring", b)
+        self.both("/api/settings/table-bring", body(S, ["新しい表", "二つめ", "新しい表", "化けた表"]))
+        self.both("/api/settings/table-bring", body("CP932の元.sqlite3", ["品目"]))
+        self.get_both(src(S))
+        for b in ({"tables": None}, body(S, []), body(S, ["無い表", "作業標準管理", "ID", "ツールで足した表", "化けた表"]),
+                  body(S, ["新しい表"])):
+            self.both("/api/settings/table-refresh", b)
+        self.both("/api/settings/table-refresh", body(S, ["タイプ", "フィルタ_設定", "タイプ"]))
+        self.both("/api/settings/table-refresh", body(S, ["TAIPU"]))
+        self.get_both(src(S))
+        def dump(kind):                     # 作り直す前の表の名前・足した日時は版ごとに秒がずれる
+            text = json.dumps(_dump_db(self.dbs[kind]), ensure_ascii=False, default=lambda b: b.hex())
+            text = re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", _STAMP.sub("<stamp>", text))
+            return _mask_dirs(self.py if kind == "python" else self.rs, text)
+        self.assertEqual(dump("python"), dump("rust"))
+        names = [n for n, _sql, _rows in _dump_db(self.dbs["python"])]
+        self.assertIn("新しい表", names)
+        self.assertIn("品目", names)
+        self.assertTrue(any(n.startswith("フィルタ_設定_作り直す前_") for n in names))
+        dp, dr = self.diag_of(self.py), self.diag_of(self.rs)
+        self.assertEqual(dp, dr)
+        self.assertIn("持ってきた: 新しい表", dp[0])
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") in ("table.bring", "table.refresh")]), 10)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def test_2_upload(self):
+        self.upload_both("../../外へ.sqlite3", (Path(self.dbs["python"]).parent / "持ってくる元.sqlite3").read_bytes())
+        self.upload_both("C:\\x\\y\\ドロップ.db", b"SQLite format 3\x00 small")
+        self.upload_both("だめ.txt", b"x")
+        self.upload_both("x.sqlite3", b"x", field="other")
+        self.upload_both("", b"x")
+        self.both("/api/settings/table-bring/upload", {"x": 1})
+        for srv in (self.py, self.rs):
+            # 引用符の中の \x は x に戻る(werkzeug と同じ)。ふつうのブラウザはファイル名だけを送る
+            self.assertEqual((srv.dir / "local" / "work" / "表を持ってくる" / "C:xyドロップ.db").read_bytes(), b"SQLite format 3\x00 small")
+
+    def get_both(self, path):
+        return self.both(path, None, method="GET")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR6aImporterTest(unittest.TestCase):
+    """Access の変換部品(TSV → .sqlite3)が Python と同じファイルを作る。"""
+
+    def test_tsv_to_sqlite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            plain = tmp / "plain"                            # エスケープ無しの TSV(試験用の形)
+            plain.mkdir()
+            (plain / "表A.tsv").write_text("管理番号\t名前\t数\n1\t上蓋\t1.5\n2\t\t\n1\t重複\tx\n\n", encoding="utf-8")
+            (plain / "表B.tsv").write_bytes("コード\t値\nA\tｱｲ\r\nB\t\"q\"\n".encode("cp932"))
+            (plain / "空.tsv").write_text("", encoding="utf-8")
+            esc = tmp / "esc"                                # bridge.vbs の出力の形(_schema.tsv と \t \n \N)
+            esc.mkdir()
+            (esc / "_schema.tsv").write_text("型\t管理番号\t3\t4\n型\t金額\t6\n型\t日付\t7\n型\t済\t11\n型\t絵\t205\n型\t文\t202\t50\n型\t壊れ\tx\n",
+                                             encoding="utf-8")
+            (esc / "型.tsv").write_bytes("\ufeff管理番号\t金額\t日付\t済\t絵\t文\t壊れ\n1\t12.5\t2024/01/02\t-1\t\\N\ta\\tb\\nc\\\\d\t\\N\n"
+                                         "2\t2502.5\t\t0\tabc\t\\N\t7\n3\t\t\t\t\t\t\n".encode("utf-8"))
+            for src in (plain, esc, ROOT / "tests" / "fixtures" / "realdata"):
+                outs = []
+                for kind in ("python", "rust"):
+                    dst = tmp / f"{src.name}_{kind}.sqlite3"
+                    cmd = ([sys.executable, "-m", "dbviewer.accdb_bridge.importer", str(src), str(dst)] if kind == "python"
+                           else [str(rust_bin()), "import-accdb", str(src), str(dst)])
+                    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=300)
+                    self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+                    lines = [l for l in p.stdout.decode("utf-8").splitlines() if l.startswith("!") or "表 /" in l]
+                    outs.append((lines, _dump_db(dst)))
+                    (Path(str(dst) + ".bak")).unlink(missing_ok=True)
+                self.assertEqual(outs[0], outs[1], src.name)
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR6aViewOnlyTest(_TwinBase):
+    RIGHTS = [("だれか", "", "編集可", 1, "")]
+
+    def test_view_only(self):
+        self.both("/api/settings/table-bring", lambda srv: {"path": str(srv.dir.parent / "x.sqlite3"), "tables": ["a"]})
+        self.both("/api/settings/table-refresh", {"tables": ["a"]})
 
 
 if __name__ == "__main__":

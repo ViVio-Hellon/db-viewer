@@ -1,4 +1,7 @@
-"""R5 の型紙を Python から書き出す(差分試験が同じ作り方で古さを見張る)。"""
+"""Rust 版に埋め込む型紙を Python から書き出す(差分試験が同じ作り方で古さを見張る)。
+
+    cd ツールのフォルダ && python rs/assets/gen_r5.py
+"""
 import struct, sys
 sys.path.insert(0, ".")  # ツールのフォルダで python rs/assets/gen_r5.py と動かす
 from pathlib import Path
@@ -12,6 +15,27 @@ for cp in range(0x80, 0x10000):
         continue
     out += struct.pack(">HH", cp, b[0] if len(b) == 1 else (b[0] << 8 | b[1]))
 Path("rs/assets/cp932_encode.bin").write_bytes(bytes(out))
+# 読む側: 1 バイトで読める字(0x80〜0xFF)と、2 バイトで読める字。Python の cp932 で読めたものだけ
+dec = bytearray()
+singles = set()
+for b in range(0x80, 0x100):
+    try:
+        ch = bytes([b]).decode("cp932")
+    except UnicodeDecodeError:
+        continue
+    singles.add(b)
+    dec += struct.pack(">HH", b, ord(ch))
+for lead in range(0x80, 0x100):
+    if lead in singles:
+        continue
+    for trail in range(0x00, 0x100):
+        try:
+            ch = bytes([lead, trail]).decode("cp932")
+        except UnicodeDecodeError:
+            continue
+        if len(ch) == 1:
+            dec += struct.pack(">HH", lead << 8 | trail, ord(ch))
+Path("rs/assets/cp932_decode.bin").write_bytes(bytes(dec))
 from dbviewer import printing
 from dbviewer.reports import render
 class S:

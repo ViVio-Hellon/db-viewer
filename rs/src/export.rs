@@ -217,7 +217,7 @@ fn write_xlsx(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<(
     let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).last_modified_time(when);
     let io = |e: std::io::Error| crate::logging::os_error_text(&e, path);
     let ze = |e: zip::result::ZipError| e.to_string();
-    let mut put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, text: &str| -> Result<(), String> {
+    let put = |z: &mut zip::ZipWriter<std::fs::File>, name: &str, text: &str| -> Result<(), String> {
         z.start_file(name, opt).map_err(ze)?;
         z.write_all(text.as_bytes()).map_err(io)
     };

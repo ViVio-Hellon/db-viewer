@@ -10,7 +10,7 @@ name = "dbviewer"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 minijinja = { version = "2", features = ["loader", "urlencode", "json", "preserve_order"] }
 serde = { version = "1", features = ["derive"] }
