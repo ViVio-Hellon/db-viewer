@@ -1,0 +1,7 @@
+
+table.rep { border-collapse: collapse; font-family: "メイリオ", Meiryo, sans-serif; font-size: @@SIZE@@pt; }
+table.rep td { padding: 1px 4px; white-space: nowrap; vertical-align: middle; line-height: 1.6; }
+table.rep td.n { text-align: right; }
+table.rep tr.all td { border: 1px solid #000; }
+table.rep tr.dbl td { border-bottom: 3px double #000; }
+table.rep tr.thin td { border-bottom: 1px solid #000; }

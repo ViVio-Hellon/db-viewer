@@ -19,3 +19,9 @@
 # 手元の業務DBは追跡していない(`.gitignore` を参照)。この指定は、
 # うっかり `git add -f` で入ったときにテキスト扱いされないための保険。
 *.db binary
+
+# Rust 版に埋め込む型紙。改行を変えさせない(Python から作ったものと 1 字ずつ同じにするため)
+rs/assets/*.bin binary
+rs/assets/*.html text eol=lf
+rs/assets/*.css text eol=lf
+rs/assets/*.js text eol=lf

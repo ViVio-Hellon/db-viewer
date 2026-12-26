@@ -212,6 +212,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/file/check", post(crate::files::api_check))
         .route("/api/file/open", post(crate::files::api_open))
         .route("/api/easy/try-place", post(crate::files::api_try_place))
+        .route("/api/export/settings", get(crate::export::api_settings))
+        .route("/api/export", post(crate::export::api_export))
+        .route("/api/export/open", post(crate::export::api_open))
+        .route("/api/print", post(crate::printing::api_print))
+        .route("/report/preview", get(crate::printing::page_preview))
         .route("/api/dist/state", get(crate::settings_page::api_dist_state))
         .route("/api/dist/export", post(crate::settings_page::api_dist_export))
         .route("/api/dist/reapply", post(crate::settings_page::api_dist_reapply))
@@ -445,6 +450,7 @@ fn is_known_route(path: &str) -> bool {
         || path.starts_with("/api/fs/")
         || path.starts_with("/api/dist/")
         || path.starts_with("/api/file/")
+        || matches!(path, "/api/export" | "/api/export/settings" | "/api/export/open" | "/api/print" | "/report/preview")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {

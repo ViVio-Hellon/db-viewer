@@ -1325,5 +1325,107 @@ class RustParityR4bTest(_TwinBase):
         self.assertEqual(len(a), len(b))
 
 
+# ----------------------------------------------------------------------
+# R5a: 出力(CSV・TSV・xlsx)と印刷
+# ----------------------------------------------------------------------
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR5aTest(_TwinBase):
+    COLS = ["番号", "名前", "数", "日付", "メモ"]
+    ROWS = [["1", "ﾊﾝﾏｰ", "120.5", "2026/10/15", "a,b"],
+            ["007", "全角１２３", "0.1", "", "改\n行"],
+            ["2", "¥−～①ⅰ😀髙", "1e3", None, "\"引用\""],
+            [3, "  ", "12345678901234567", "x", "\t"],
+            [4.5, True, "-0", "inf", "\x01制御"],
+            ["", "短い"], []]
+
+    def test_assets_match_python(self):
+        """Rust に埋め込んだ cp932 の表と印刷の型紙が、いまの Python から作ったものと同じ。"""
+        import runpy
+        import shutil
+        tmp = Path(self._tmp.name) / "gen"
+        (tmp / "rs" / "assets").mkdir(parents=True)
+        gen = ROOT / "rs" / "assets" / "gen_r5.py"
+        cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            sys.path.insert(0, str(ROOT))
+            runpy.run_path(str(gen), run_name="__main__")
+        finally:
+            os.chdir(cwd)
+        for name in ("cp932_encode.bin", "print_page.html", "print_report.css", "print_view.css"):
+            self.assertEqual((tmp / "rs" / "assets" / name).read_bytes(), (ROOT / "rs" / "assets" / name).read_bytes().replace(b"\r\n", b"\n")
+                             if not name.endswith(".bin") else (ROOT / "rs" / "assets" / name).read_bytes(),
+                             f"rs/assets/{name} を作り直してください(python rs/assets/gen_r5.py)")
+        shutil.rmtree(tmp)
+
+    def get_both(self, path):
+        return self.both(path, None, method="GET")
+
+    def files_of(self, srv, path):
+        import zipfile
+        p = Path(path)
+        if p.suffix == ".xlsx":
+            with zipfile.ZipFile(p) as z:
+                return [(i.filename, i.compress_type, z.read(i.filename)) for i in z.infolist()]
+        return p.read_bytes()
+
+    def export_both(self, body):
+        got = []
+        for srv in (self.py, self.rs):
+            st, _, b = srv.get("/api/export", method="POST", body=body)
+            files = self.files_of(srv, b["path"]) if st == 200 else None
+            got.append((st, self._norm(srv, b), files))
+        self.assertEqual(got[0][:2], got[1][:2], body)
+        self.assertEqual(got[0][2], got[1][2], body)
+        return got[0]
+
+    def test_1_export(self):
+        self.get_both("/api/export/settings")
+        C, R = self.COLS, self.ROWS
+        for body in ({}, {"columns": [], "rows": R}, {"columns": "x", "rows": R}, {"columns": C, "rows": []},
+                     {"columns": C, "rows": "x"}):
+            self.both("/api/export", body)
+        for i, (fmt, enc) in enumerate((("csv", "cp932"), ("csv", "utf-8-sig"), ("tsv", "cp932"), ("txt", "utf-8-sig"),
+                                         ("xlsx", "cp932"), ("CSV", "知らない"), ("", ""), ("pdf", "cp932"))):
+            self.export_both({"columns": C, "rows": R, "name": f"出力{i}", "format": fmt, "encoding": enc})
+        self.export_both({"columns": C, "rows": R, "name": "出力0", "format": "csv"})        # 同じ名前 → _2
+        self.export_both({"columns": C, "rows": R, "name": " a/b:c*?.. ", "format": "xlsx"})
+        self.export_both({"columns": ["só", 1, None], "rows": [["x"], [""]], "name": "列が変", "format": "xlsx"})
+        self.export_both({"columns": [""], "rows": [[""], ["a"]], "name": "一列", "format": "csv"})
+        got = self.export_both({"columns": C, "rows": R[:1], "format": "csv"})                   # 名前は今の時刻
+        self.assertRegex(got[1]["path"], r"<stamp>\.csv$")
+        self.both("/api/settings/save", {"export_format": "tsv", "export_encoding": "utf-8-sig", "export_dir": "出力先2"})
+        self.get_both("/api/export/settings")
+        self.export_both({"columns": C, "rows": R, "name": "設定どおり"})
+        if os.name != "nt":
+            self.both("/api/export/open", {})
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") == "export"]), 10)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def test_2_print(self):
+        C, R = self.COLS, self.ROWS
+        wide = ["列" + str(i) * 30 for i in range(12)]
+        for body in ({}, {"columns": C, "rows": []}, {"columns": C, "rows": R},
+                     {"title": "<題>&", "note": "注 \"x\"", "columns": C, "rows": R, "numeric": [0, 1, "", "a", None]},
+                     {"columns": wide, "rows": [["長い値" * 20] * 12] * 3, "numeric": "ab"},
+                     {"columns": C, "rows": [["x"]] * 20001}):
+            got = []
+            for srv in (self.py, self.rs):
+                st, _, b = srv.get("/api/print", method="POST", body=body)
+                html = None
+                if st == 200:
+                    pst, phd, praw = srv.request(b["preview"])
+                    html = (pst, phd.get("content-type"), praw.decode("utf-8"))
+                    b = {**b, "preview": re.sub(r"id=[0-9a-f]{32}$", "id=<id>", b["preview"])}
+                got.append((st, b, html))
+            self.assertEqual(got[0], got[1], str(body)[:200])
+        for srv in (self.py, self.rs):
+            st, hd, b = srv.request("/report/preview?id=nai")
+            self.assertEqual((st, hd.get("content-type"), b.decode()), (404, "text/plain; charset=utf-8", "この印刷用の画面はもうありません。一覧から作り直してください。"))
+
+
 if __name__ == "__main__":
     unittest.main()

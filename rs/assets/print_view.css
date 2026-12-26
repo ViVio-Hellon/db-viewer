@@ -1,0 +1,9 @@
+
+.vh { display:flex; justify-content:space-between; align-items:baseline; margin:0 0 3mm; font-size:10pt; }
+.vh span { font-size:8pt; color:#444; }
+table.vw { border-collapse:collapse; table-layout:fixed; font-family:"Meiryo UI","Yu Gothic UI",sans-serif; font-size:@@PT@@pt; }
+table.vw th, table.vw td { border:0.6pt solid #555; padding:0.6mm 1mm; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+table.vw th { background:#e8eef1; text-align:left; }
+table.vw td.n { text-align:right; font-variant-numeric:tabular-nums; }
+table.vw thead { display:table-header-group; }
+table.vw tr { break-inside:avoid; }

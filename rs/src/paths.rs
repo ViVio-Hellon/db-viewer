@@ -76,6 +76,26 @@ pub fn strip_verbatim(p: PathBuf) -> PathBuf {
     p
 }
 
+/// Python `Path.mkdir(parents=True, exist_ok=True)`(だめだったフォルダも返す)。
+pub fn make_dirs(p: &Path) -> Result<(), (std::io::Error, PathBuf)> {
+    match std::fs::create_dir(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match p.parent() {
+                Some(parent) if parent != p && !parent.as_os_str().is_empty() => make_dirs(parent)?,
+                _ => return Err((e, p.to_path_buf())),
+            }
+            match std::fs::create_dir(p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+                Err(e) => Err((e, p.to_path_buf())),
+            }
+        }
+        Err(e) => Err((e, p.to_path_buf())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

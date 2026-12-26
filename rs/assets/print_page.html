@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><title>@@TITLE@@</title><style>@@PAGECSS@@
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { font-family: "Meiryo UI", "Yu Gothic UI", sans-serif; color: #000; }
+.sheet { page-break-after: always; }
+.sheet:last-child { page-break-after: auto; }
+table.form { width: 100%; border-collapse: collapse; table-layout: fixed; }
+table.form th, table.form td { border: 1px solid #000; padding: 2px 4px; }
+table.form th { background: #f0f0f0; font-weight: bold; }
+.right { text-align: right; }
+.center { text-align: center; }
+.big { font-size: 28pt; font-weight: bold; }
+@media screen {
+  body { background: #e5e7eb; padding: 12px; }
+  /* 大きさと余白は帳票ごと(`PageSetup.screen_css`)。紙と同じに描く */
+  .sheet { background: #fff; margin: 0 auto 12px;
+           box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+  .screen-only { margin: 0 auto 12px; max-width: 900px; color: #374151;
+                 font-size: 12px; }
+}
+@media print { .screen-only { display: none; } }
+
+@@SCREENCSS@@
+
+@@EXTRACSS@@</style></head><body><div class="screen-only printbar" role="toolbar" aria-label="印刷"><button type="button" id="printNow">⎙ 印刷する</button><button type="button" id="printClose">閉じる</button><span>(<b>Ctrl+P</b> でも印刷できます)印刷の窓で用紙・余白がページ設定どおりか確認してください(「背景のグラフィック」を有効にすると網掛けも印刷されます)。<span id="printCloseNote"></span></span></div><style>@media screen{.printbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.printbar button{font:inherit;font-size:13px;padding:6px 14px;cursor:pointer}#printNow{font-weight:bold}}</style><script>(function(){document.getElementById("printNow").addEventListener("click",function(){var a=document.activeElement;if(a&&a.closest&&a.closest("[data-edit]"))a.blur();window.print();});document.getElementById("printClose").addEventListener("click",function(){var desk=window.__TAURI__&&window.__TAURI__.core;if(desk){desk.invoke("close_window");return;}window.close();window.setTimeout(function(){if(!window.closed)document.getElementById("printCloseNote").textContent="(この窓はブラウザの × で閉じてください)";},300);});}());</script>@@SHEETS@@</body></html>

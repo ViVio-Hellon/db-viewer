@@ -4,7 +4,7 @@
 > 進めたら更新する(作業目的・未完了・次にすることを最新に)。
 
 ## 作業目的
-**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R4b 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 34 件)。次は R5(設計書の R5 の行)。
+**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R4b・R5a 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 37 件)。次は R5b(帳票・一覧 SQL・DB の関数)。
 以前から: DBビューア(VBA の汎用システムを Python Web に移植したもの)の改修と不具合修正。
 ブランチ `claude/practical-faraday-uaqid6` に push(PR は頼まれたときだけ)。最新は 0.47.0。
 
@@ -16,7 +16,7 @@
 - `/api/list/value` が無い行で空を返す件: 保留(利用者の判断待ち)
 
 ## 次にすること
-- Rust 移行 R5: 設計書の R5 の行を読んで始める。R4b の PDF 化(go=1)は Office の入った実機で確かめる/api/list/cell・value は R7。FORMAT・VBADATE は使う所を移すときに
+- Rust 移行 R5b: /api/report/run。sql_builder.build(絞り込みなし)・records.run_query・shared_db の FORMAT/VBADATE 関数・reports(REPORT・SUITOU・DAITYO・GIKAKU)・render.to_html(型紙 print_report.css は作ってある)。VBA 実出力 tests/fixtures/realdata/expected/帳票出力例_2024-03-28.tsv との照合も。R4b の PDF 化(go=1)は Office の入った実機で確かめる/api/list/cell・value は R7。FORMAT・VBADATE は使う所を移すときに
 - 0.46.3 を入れてもらい、足して開く・状態を再確認が終わるか確かめてもらう。消えた設定は配布設定の読み込み直しか、選び直しで戻す
 
 ## 重要な決まり・決定
@@ -41,7 +41,7 @@
 - CI run 56 の画面の試験(かんたん設定)が Windows で落ちた → 起動 URL から入るようにして run 57 は通った(原因は確定していない)
 
 ## 完了(短く)
-- Rust R0 土台 / R1 DB 接続・一覧・権限 / R2 書く道・頭書き・記録(jsonl)・書く要求の 1 つずつ・自動終了(R0 の取りこぼし) / R3a ログイン・権限の画面・管理者パスワード・かんたん設定・見えない文字 / R3b 設定画面・接続先・配布設定(Windows のパスは paths::py_resolve で揃える) / R4a ファイルを探す・開く・プレビュー・try-place(difflib を移した。警告の間引きは logging::warn_fmt で文の型) / R4b Excel・Word のプレビュー・cscript の PDF 化・片付け(型紙は rs/assets/office_*。include_str の改行は LF に揃える。CI run 51917632216 成功)
+- Rust R0 土台 / R1 DB 接続・一覧・権限 / R2 書く道・頭書き・記録(jsonl)・書く要求の 1 つずつ・自動終了(R0 の取りこぼし) / R3a ログイン・権限の画面・管理者パスワード・かんたん設定・見えない文字 / R3b 設定画面・接続先・配布設定(Windows のパスは paths::py_resolve で揃える) / R4a ファイルを探す・開く・プレビュー・try-place(difflib を移した。警告の間引きは logging::warn_fmt で文の型) / R4b Excel・Word のプレビュー・cscript の PDF 化・片付け(型紙は rs/assets/office_*。include_str の改行は LF に揃える) / R5a 出力・印刷(CP932 は Python から作った表。型紙は rs/assets/gen_r5.py で作る)
 - 0.46.3〜0.46.6 設定が消える・重い調べ・起動失敗の見せ方 / 0.47.0 「＋ 絞り込みを足す」
 - 0.38〜0.43 かんたん設定・見えない文字 / 0.44 PID の使い回し / 0.45 表を削除・接続先 / 0.46 構造点検の改善 1〜6 / 全体像のページ更新
 

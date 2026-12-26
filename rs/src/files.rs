@@ -996,7 +996,7 @@ fn check_inner(st: &AppState, hd: &HeaderMap, raw: &[u8]) -> Response {
 }
 
 /// その PC の既定のアプリで開く(Windows は Excel・Word・PDF の読み手)。
-fn launch(p: &Path) -> Result<(), String> {
+pub fn launch(p: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

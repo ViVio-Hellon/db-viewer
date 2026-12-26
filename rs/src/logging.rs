@@ -81,7 +81,7 @@ pub fn default_dir() -> PathBuf {
 
 pub fn probe_writable(folder: &Path) -> String {
     let r = (|| -> Result<(), (std::io::Error, PathBuf)> {
-        make_dirs(folder)?;
+        crate::paths::make_dirs(folder)?;
         let probe = folder.join(format!(".dbviewer_probe_{}", std::process::id()));
         std::fs::write(&probe, "x").map_err(|e| (e, probe.clone()))?;
         std::fs::remove_file(&probe).map_err(|e| (e, probe.clone()))
@@ -89,26 +89,6 @@ pub fn probe_writable(folder: &Path) -> String {
     match r {
         Ok(()) => String::new(),
         Err((e, p)) => os_error_text(&e, &p),
-    }
-}
-
-/// Python `Path.mkdir(parents=True, exist_ok=True)`(だめだったフォルダも返す)。
-fn make_dirs(p: &Path) -> Result<(), (std::io::Error, PathBuf)> {
-    match std::fs::create_dir(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match p.parent() {
-                Some(parent) if parent != p && !parent.as_os_str().is_empty() => make_dirs(parent)?,
-                _ => return Err((e, p.to_path_buf())),
-            }
-            match std::fs::create_dir(p) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
-                Err(e) => Err((e, p.to_path_buf())),
-            }
-        }
-        Err(e) => Err((e, p.to_path_buf())),
     }
 }
 
