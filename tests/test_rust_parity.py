@@ -1427,5 +1427,102 @@ class RustParityR5aTest(_TwinBase):
             self.assertEqual((st, hd.get("content-type"), b.decode()), (404, "text/plain; charset=utf-8", "この印刷用の画面はもうありません。一覧から作り直してください。"))
 
 
+# ----------------------------------------------------------------------
+# R5b: 帳票(REPORT ほか)と一覧 SQL(CODESQL)・DB の関数(FORMAT・VBADATE)
+# ----------------------------------------------------------------------
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR5bTest(_TwinBase):
+    def sql_both(self, *stmts):
+        import sqlite3
+        from contextlib import closing
+        for kind in ("python", "rust"):
+            with closing(sqlite3.connect(self.dbs[kind])) as c, c:
+                for st in stmts:
+                    c.execute(*st) if isinstance(st, tuple) else c.execute(st)
+
+    def report_both(self, body):
+        got = []
+        for srv in (self.py, self.rs):
+            st, _, b = srv.get("/api/report/run", method="POST", body=body)
+            html = None
+            if st == 200:
+                pst, phd, praw = srv.request(b["preview"])
+                html = (pst, phd.get("content-type"), praw.decode("utf-8"))
+                b = {**b, "preview": re.sub(r"id=[0-9a-f]{32}$", "id=<id>", b["preview"])}
+            got.append((st, b, html))
+        if got[0] != got[1]:
+            import difflib
+            a = got[0][2][2].splitlines() if got[0][2] else [repr(got[0][:2])]
+            c = got[1][2][2].splitlines() if got[1][2] else [repr(got[1][:2])]
+            self.fail(f"{body} の帳票が違います:\n" + "\n".join(list(difflib.unified_diff(a, c, "python", "rust", lineterm=""))[:40]))
+        return got[0]
+
+    def set_report(self, text):
+        self.sql_both(("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '帳票'", (text,)))
+
+    def test_1_report(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.dbs["python"])) as c:
+            keys = [r[0] for r in c.execute("SELECT 管理番号 FROM 作業標準管理 ORDER BY rowid LIMIT 40")]
+            rowids = [r[0] for r in c.execute("SELECT rowid FROM 作業標準管理 ORDER BY rowid DESC LIMIT 30")]
+        got = self.report_both({})
+        self.assertEqual(got[0], 200)
+        self.assertIn("GrandTotal", got[2][2])
+        self.assertIn("小計", got[2][2])
+        self.report_both({"keys": keys})
+        self.report_both({"keys": [str(k) for k in keys[:5]] + [True, None, 1.5]})
+        self.report_both({"keys": rowids + ["x", None, True, "3"], "by": "rowid"})
+        self.report_both({"keys": []})
+        self.report_both({"keys": "x"})
+        for bad in ("", "REPORT", "a/b/c", "a/b/c/NAI", "/x/y/REPORT/余り"):
+            self.set_report(bad)
+            self.report_both({})
+        # 結合・金額・追加表示・ソート・初期フィルタ(日付の比較は VBADATE)
+        self.sql_both("CREATE TABLE 区分マスタ (区分 TEXT, 区分名 TEXT)",
+                      "INSERT INTO 区分マスタ SELECT DISTINCT 区分, '名:' || 区分 FROM 作業標準管理",
+                      "UPDATE 作業標準管理_設定 SET マスタ結合 = '区分マスタ/区分/区分名' WHERE 項目名 = '区分'",
+                      "UPDATE 作業標準管理_設定 SET 表示 = '金額' WHERE 項目名 IN ('A', 'RA')",
+                      "UPDATE 作業標準管理_設定 SET 追加表示 = '[作業名]/[Ⅰ]*1000.5/千倍/金額' WHERE 項目名 = '作業名'",
+                      "UPDATE 作業標準管理_設定 SET ソート = 'DESC' WHERE 項目名 = '作業NO'",
+                      "UPDATE 作業標準管理 SET A = '1234.5' WHERE rowid % 3 = 0",
+                      "UPDATE 作業標準管理 SET RA = CASE rowid % 4 WHEN 0 THEN '1234.5' WHEN 1 THEN '-2.5' WHEN 2 THEN 'あ' ELSE 99999.5 END",
+                      ("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '初期フィルタ'", ("[更新日] >= #2020/1/1# OR [更新日] IS NULL",)))
+        self.set_report("/出力原紙.xlsx/作業標準/REPORT")
+        self.report_both({})                       # 初期フィルタに / がある → 列/演算子/値 として読まれて壊れた SQL(VBA の癖)
+        self.sql_both(("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '初期フィルタ'", ("[更新日] >= #2020-1-1# OR [更新日] < #2000-1-1 0:00#",)))
+        got = self.report_both({})
+        self.assertEqual(got[0], 200)
+        self.assertIn("1,235", got[2][2])
+        self.sql_both(("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '初期フィルタ'", ("区分/<>/ない",)))
+        self.report_both({})
+        self.sql_both(("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '初期フィルタ'", ("[無い列] = 1",)))
+        self.report_both({})
+        self.sql_both(("UPDATE 全般設定 SET 設定内容 = ? WHERE 項目名 = '初期フィルタ'", ("作業NO/=/存在しない",)))
+        self.report_both({})
+        def mask(recs):                     # 印刷用の画面の番号は乱数なので伏せる
+            return [json.loads(re.sub(r"id=[0-9a-f]{32}", "id=<id>", json.dumps(r, ensure_ascii=False))) for r in recs]
+        a, b = mask(self.records(self.py)), mask(self.records(self.rs))
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") == "report"]), 5)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def test_2_other_reports(self):
+        self.sql_both(*[f"ALTER TABLE 作業標準管理 ADD COLUMN {c} TEXT" for c in
+                        ("日付", "使用内容", "差", "残高", "担当者", "整理番号", "金種増減", "最新版", "規定名称", "使用フラグ",
+                         "制定日", "R1", "R2", "R12")],
+                      "UPDATE 作業標準管理 SET 日付 = '2024/' || ((rowid % 12) + 1) || '/5', 使用内容 = '内容' || rowid, "
+                      "差 = CASE WHEN rowid % 4 = 0 THEN '1,200' ELSE rowid * 10 END, 残高 = 1000 - rowid, 担当者 = 'ﾀﾅｶ', "
+                      "整理番号 = rowid, 金種増減 = '0,' || (rowid % 3) || ',1,0,2,0,0,0,1,5', 最新版 = 'R' || (rowid % 4), "
+                      "規定名称 = '規定' || rowid, R1 = '初版', R12 = 'x'",
+                      "UPDATE 作業標準管理 SET 日付 = 'だめ' WHERE rowid % 7 = 0")
+        for text in ("x/y/z/SUITOUREPORT", "x/y/z/DAITYOREPORT", "x/y/z/DAITYOREPORT/3", "x/y/z/DAITYOREPORT/-8",
+                     "x/y/z/DAITYOREPORT/abc", "x/y/z/GIKAKUREPORT"):
+            self.set_report(text)
+            self.report_both({})
+            self.report_both({"keys": ["1", "2", "3"]})
+
+
 if __name__ == "__main__":
     unittest.main()

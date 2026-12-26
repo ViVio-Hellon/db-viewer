@@ -39,7 +39,33 @@ pub fn connect(path: &Path) -> Result<Connection, DbNotFound> {
     }
     let conn = Connection::open(path).map_err(|e| DbNotFound(format!("開けません: {e}\n{}", path.display())))?;
     let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    register_functions(&conn);
     Ok(conn)
+}
+
+/// VBA/Access の SQL をそのまま通すための関数(Python `shared_db.register_functions`)。
+///   `FORMAT(x, '#,##0')` … Access の `Format`。CODESQL が「金額」列に付ける
+///   `VBADATE(text)`     … TEXT 列と日付リテラルの比較を Access と同じにする
+pub fn register_functions(conn: &Connection) {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let _ = conn.create_scalar_function("FORMAT", 2, flags, |ctx| {
+        let v = ctx.get_raw(0);
+        let fmt = crate::pyval::sql_str(ctx.get_raw(1));
+        let fmt_is = matches!(ctx.get_raw(1), ValueRef::Text(_)) && fmt == "#,##0";
+        Ok(match v {
+            ValueRef::Null if fmt_is => String::new(),
+            ValueRef::Null => String::new(),
+            other if fmt_is => crate::vba::format_thousands(&crate::pyval::sql_str(other)),
+            other => crate::pyval::sql_str(other),
+        })
+    });
+    let _ = conn.create_scalar_function("VBADATE", 1, flags, |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Null => String::new(),
+            other => crate::vba::normalize_date_text(&crate::pyval::sql_str(other)),
+        })
+    });
 }
 
 /// 列名・表名を `[ ]` で囲む(VBA と同じ書き方)。

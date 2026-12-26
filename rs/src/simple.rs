@@ -530,6 +530,8 @@ pub fn sql_err(e: &rusqlite::Error) -> String {
             m.clone()
         }
         rusqlite::Error::SqliteFailure(f, None) => f.to_string(),
+        // 文の書き間違い: rusqlite は「in <SQL> at offset N」を足すが、Python の sqlite3 は SQLite の文だけ
+        rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
         other => other.to_string(),
     }
 }

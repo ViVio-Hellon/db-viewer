@@ -9,6 +9,8 @@ mod db_files;
 mod difflib;
 mod export;
 mod printing;
+mod reports;
+mod sql_builder;
 mod files;
 mod local_paths;
 mod office_bridge;
