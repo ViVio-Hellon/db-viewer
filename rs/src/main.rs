@@ -4,10 +4,12 @@
 //!   3. ポートを選んで待ち受け → ロックを書く → ブラウザを開く(`--no-browser` なら URL を出すだけ)
 //!   4. `/api/shutdown` か Ctrl+C で終わる。終わるときに自分のロックを消す
 
+mod access;
 mod admin;
 mod app_config;
 mod auth;
 mod db;
+mod easy;
 mod grid;
 mod idle;
 mod list;

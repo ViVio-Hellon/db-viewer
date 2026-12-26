@@ -338,7 +338,7 @@ impl WriteResult {
     }
 }
 
-fn number(text: &str) -> Option<f64> {
+pub fn number(text: &str) -> Option<f64> {
     use unicode_normalization::UnicodeNormalization;
     let t: String = text.nfkc().collect::<String>().replace(',', "");
     let t = t.trim();

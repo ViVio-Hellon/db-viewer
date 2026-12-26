@@ -131,6 +131,23 @@ pub fn router(state: Shared) -> Router {
         .route("/api/list/view", post(crate::list::api_view))
         .route("/api/list/add-column", post(crate::list::api_add_column))
         .route("/api/list/drop-table", post(crate::list::api_drop_table))
+        .route("/login", get(crate::access::login_page))
+        .route("/api/session", get(crate::access::api_session))
+        .route("/api/login", post(crate::access::api_login))
+        .route("/api/logout", post(crate::access::api_logout))
+        .route("/api/easy/rights", post(crate::access::api_rights))
+        .route("/api/easy/settings-file", post(crate::access::api_settings_file))
+        .route("/api/easy/access/unlock", post(crate::access::api_unlock))
+        .route("/api/easy/access/rows", post(crate::access::api_rows))
+        .route("/api/easy/access/save", post(crate::access::api_save))
+        .route("/api/easy/access/delete", post(crate::access::api_delete))
+        .route("/api/easy/access/password", post(crate::access::api_password))
+        .route("/api/easy/state", post(crate::easy::api_state))
+        .route("/api/easy/columns", post(crate::easy::api_columns))
+        .route("/api/easy/retire", post(crate::easy::api_retire))
+        .route("/api/easy/char-check", post(crate::easy::api_char_check))
+        .route("/api/easy/char-clean", post(crate::easy::api_char_clean))
+        .route("/api/easy/values", post(crate::easy::api_values))
         .fallback(not_found)
         .layer(middleware::from_fn(write_lock))
         .layer(middleware::from_fn_with_state(state.clone(), security))
@@ -150,6 +167,10 @@ const MAX_BODY: usize = 256 * 1024 * 1024;
 /// 応答に付ける印: 思わぬエラーを記録済み(Python g.recorded)。
 #[derive(Clone)]
 pub struct Recorded;
+
+/// 記録に残す「送った値」を伏せ字にしたもの(Python `g.trace_sent`)。答えの拡張に入れる
+#[derive(Clone)]
+pub struct SentOverride(pub serde_json::Value);
 
 fn is_json_type(ct: &str) -> bool {
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -192,6 +213,7 @@ async fn record(req: Request, next: Next) -> Response {
         h.insert(header::EXPIRES, HeaderValue::from_static("0"));
     }
     let recorded = parts.extensions.get::<Recorded>().is_some();
+    let sent = parts.extensions.get::<SentOverride>().map(|o| o.0.clone()).unwrap_or(sent);
     if path.starts_with("/static/") || QUIET_PATHS.contains(&path.as_str()) || recorded {
         return Response::from_parts(parts, body);
     }
@@ -296,7 +318,18 @@ pub fn server_error_typed(kind: &str, what: &str) -> Response {
 // ------------------------------------------------------------------
 // 守り
 // ------------------------------------------------------------------
-fn query_param(q: Option<&str>, key: &str) -> String {
+/// 問いの値(無ければ None。Python `request.args.get`)。
+pub fn query_get(q: Option<&str>, key: &str) -> Option<String> {
+    for pair in q.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(&k.replace('+', " ")) == key {
+            return Some(percent_decode(&v.replace('+', " ")));
+        }
+    }
+    None
+}
+
+pub fn query_param(q: Option<&str>, key: &str) -> String {
     for pair in q.unwrap_or("").split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         if k == key {
@@ -333,7 +366,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_known_route(path: &str) -> bool {
-    matches!(path, "/" | "/list" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown") || path.starts_with("/static/") || path.starts_with("/api/list/")
+    matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -445,7 +478,7 @@ pub fn shell_context(st: &AppState, active: &str, headers: &HeaderMap) -> JValue
     }
 }
 
-fn render(st: &AppState, name: &str, ctx: JValue) -> Response {
+pub fn render(st: &AppState, name: &str, ctx: JValue) -> Response {
     match st.env.get_template(name).and_then(|t| t.render(ctx)) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {

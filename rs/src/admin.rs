@@ -128,7 +128,7 @@ fn backup(conf: &AppConfig, conn: &Connection, why: &str) -> std::io::Result<Str
     Ok(backup_copy(conf, &path, why)?.display().to_string())
 }
 
-fn io_text(e: &std::io::Error) -> String {
+pub fn io_text(e: &std::io::Error) -> String {
     // Python の OSError の文([Errno n] 文 / [WinError n] 文)に近い形
     match e.raw_os_error() {
         Some(n) if cfg!(windows) => format!("[WinError {n}] {e}"),

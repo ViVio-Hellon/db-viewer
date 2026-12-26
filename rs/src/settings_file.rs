@@ -102,7 +102,93 @@ impl<'a> SettingsFile<'a> {
 
     /// ファイルと 3 つの表をそろえる。作ったときは、この PC の今までの接続先・梱包資材マスタの権限を入れる。
     pub fn ensure(&self) -> rusqlite::Result<PathBuf> {
+        self.ensure_at(&self.path())
+    }
+
+    /// 入れた文字 → ファイル。フォルダだけなら既定の名前を付ける。拡張子が無ければ .sqlite3(Python `target_of`)。
+    pub fn target_of(&self, text: &str) -> PathBuf {
+        let p = crate::paths::resolve_dir(text.trim().trim_matches('"'), &crate::app_config::app_root());
+        if p.is_dir() {
+            return p.join(DEFAULT_NAME);
+        }
+        let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+        if ext == ".sqlite3" || ext == ".db" {
+            p
+        } else {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            p.with_file_name(format!("{name}.sqlite3"))
+        }
+    }
+
+    /// 設定に入れる前に確かめる → (ファイル, だめなら理由)。空は既定の場所(Python `check_target`)。
+    pub fn check_target(&self, text: &str) -> Result<PathBuf, String> {
+        let text = text.trim().trim_matches('"');
+        if text.is_empty() {
+            return Ok(self.default_path());
+        }
+        let p = self.target_of(text);
+        let parent = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
+        if !parent.is_dir() {
+            return Err(format!("フォルダが見つかりません: {}(共有フォルダならつながっているか確かめてください)", parent.display()));
+        }
+        if p.exists() {
+            let r = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| {
+                c.busy_timeout(Duration::from_secs(3))?;
+                c.prepare("SELECT name FROM sqlite_master LIMIT 1")?.query_map([], |_| Ok(()))?.for_each(drop);
+                Ok(())
+            });
+            if let Err(e) = r {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                return Err(format!("{name} は .sqlite3 として読めません: {}", crate::simple::sql_err(&e)));
+            }
+        }
+        let why = crate::logging::probe_writable(&parent);
+        if !why.is_empty() {
+            return Err(format!("このフォルダに書き込めません: {}({why})", parent.display()));
+        }
+        Ok(p)
+    }
+
+    /// 画面に出す: どのファイルか・あるか・行の数(Python `info`。無ければ作る)。
+    pub fn info(&self) -> Value {
         let p = self.path();
+        let mut exists = p.is_file();
+        let mut problem = String::new();
+        let mut counts = serde_json::Map::new();
+        let r = self.ensure_at(&p).and_then(|q| {
+            let c = Connection::open(q)?;
+            c.busy_timeout(TIMEOUT)?;
+            for t in [T_DBS, T_EASY, T_RIGHTS] {
+                let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0))?;
+                counts.insert(t.into(), Value::from(n));
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => exists = true,
+            Err(e) => problem = crate::simple::sql_err(&e),
+        }
+        serde_json::json!({"path": p.display().to_string(), "configured": self.configured(), "default": self.default_path().display().to_string(),
+                           "exists": exists, "problem": problem, "counts": counts})
+    }
+
+    /// かんたん設定を書く(Python `easy_write`。1 つの取引)。
+    pub fn easy_write(&self, db: &Path, table: &str, text: &str, user: &str) -> rusqlite::Result<()> {
+        let c = self.connect()?;
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        let r = c.execute(&format!("INSERT OR REPLACE INTO \"{T_EASY}\" VALUES (?, ?, ?, ?, ?)"),
+            (path_key(&db.display().to_string()), table, text, user, chrono::Local::now().format("%Y/%m/%d %H:%M:%S").to_string()));
+        match r {
+            Ok(_) => c.execute_batch("COMMIT"),
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn ensure_at(&self, p: &Path) -> rusqlite::Result<PathBuf> {
+        let p = p.to_path_buf();
         let key = p.display().to_string();
         {
             let g = READY.lock().unwrap_or_else(|e| e.into_inner());

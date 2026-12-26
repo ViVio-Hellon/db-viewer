@@ -42,6 +42,14 @@ pub struct Decision {
     pub edit: bool,
     pub source: String,
     pub reason: String,
+    /// Python `Decision.to_dict()`(edit・source・reason・login_id・pc・path・matched・checked_at・label の順)
+    pub dict: Value,
+}
+
+fn decision(edit: bool, source: &str, reason: String, login: &str, pc: &str, path: &str, matched: Vec<Value>) -> Decision {
+    let dict = json!({"edit": edit, "source": source, "reason": reason, "login_id": login, "pc": pc, "path": path,
+        "matched": matched, "checked_at": now(), "label": if edit { LABEL_EDIT } else { LABEL_VIEW }});
+    Decision { edit, source: source.into(), reason, dict }
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +60,7 @@ pub struct Session {
     pub last_seen: f64,
     pub checked_at: f64,
     pub source: String,
+    pub rights: Option<Value>,
 }
 
 impl Session {
@@ -69,7 +78,7 @@ fn val_str(v: Option<&Value>) -> String {
     v.map(value_text).unwrap_or_default()
 }
 
-fn enabled(v: Option<&Value>) -> bool {
+pub fn enabled(v: Option<&Value>) -> bool {
     !OFF.contains(&norm_key(&val_str(v)).as_str())
 }
 
@@ -100,7 +109,7 @@ impl<'a> Auth<'a> {
         self.conf.local_dir("runtime").join("access_rights.json")
     }
 
-    fn read_rows(path: &std::path::Path) -> Result<Vec<Map<String, Value>>, String> {
+    pub fn read_rows(path: &std::path::Path) -> Result<Vec<Map<String, Value>>, String> {
         if !path.is_file() {
             return Err(format!("見つかりません: {}", path.display()));
         }
@@ -135,26 +144,35 @@ impl<'a> Auth<'a> {
                     let at = c.get("checked_at").and_then(Value::as_f64).unwrap_or(0.0);
                     let when = chrono::DateTime::from_timestamp(at as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%m/%d %H:%M").to_string()).unwrap_or_default();
                     crate::logging::warn("access_rights", &format!("設定ファイルのアクセス権限を読めないので前回の結果({when})を使います: {exc}"));
-                    return Decision { edit: c.get("edit").and_then(Value::as_bool).unwrap_or(false), source: "cache".into(),
-                        reason: format!("設定ファイルに届かないので、前回({when})読めた結果を使っています: {exc}") };
+                    let matched = match c.get("matched") {
+                        Some(Value::Array(a)) => a.clone(),
+                        _ => vec![],
+                    };
+                    let edit = c.get("edit").map_or(false, |v| match v {
+                        Value::Bool(b) => *b,
+                        Value::Number(n) => n.as_f64() != Some(0.0),
+                        Value::String(s) => !s.is_empty(),
+                        Value::Null => false,
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(o) => !o.is_empty(),
+                    });
+                    return decision(edit, "cache", format!("設定ファイルに届かないので、前回({when})読めた結果を使っています: {exc}"), login, pc, &pstr, matched);
                 }
                 crate::logging::warn("access_rights", &format!("設定ファイルのアクセス権限を読めません(前回の結果も無いので閲覧のみ): {exc}"));
-                return Decision { edit: false, source: "unreachable".into(), reason: format!("設定ファイルのアクセス権限を読めないので、閲覧のみにしています: {exc}") };
+                return decision(false, "unreachable", format!("設定ファイルのアクセス権限を読めないので、閲覧のみにしています: {exc}"), login, pc, &pstr, vec![]);
             }
         };
         if rows.is_empty() {
-            return Decision { edit: true, source: "unset".into(),
-                reason: "アクセス権限の表にまだ行が無いので、誰でも編集できます(設定 → かんたん設定 → 権限 で行を足すと効き始めます)。".into() };
+            return decision(true, "unset", "アクセス権限の表にまだ行が無いので、誰でも編集できます(設定 → かんたん設定 → 権限 で行を足すと効き始めます)。".into(), login, pc, &pstr, vec![]);
         }
         let hit: Vec<&Map<String, Value>> = rows.iter().filter(|r| is_edit(r.get("権限")) && enabled(r.get("有効")) && applies(r, login, pc)).collect();
         let edit = !hit.is_empty();
         let reason = if edit { format!("アクセス権限の {} 行が当てはまりました({LABEL_EDIT})。", hit.len()) } else { format!("アクセス権限に、この ID・PC で {LABEL_EDIT} の行がありません。") };
         let matched: Vec<Value> = hit.iter().map(|r| Value::Object(COLS.iter().map(|k| (k.to_string(), r.get(*k).cloned().unwrap_or(Value::Null))).collect())).collect();
-        let d = json!({"edit": edit, "source": "master", "reason": reason, "login_id": login, "pc": pc, "path": pstr,
-            "matched": matched, "checked_at": now(), "label": if edit { LABEL_EDIT } else { LABEL_VIEW }});
+        let d = decision(edit, "master", reason, login, pc, &pstr, matched);
         let _ = std::fs::create_dir_all(self.cache_file().parent().unwrap());
-        let _ = std::fs::write(self.cache_file(), d.to_string());
-        Decision { edit, source: "master".into(), reason }
+        let _ = std::fs::write(self.cache_file(), crate::trace::py_json(&d.dict));
+        d
     }
 
     /// Access.log に 1 行(VBA と同じ: 日時 TAB PC TAB OS TAB ユーザー TAB 文 TAB VER。cp932・CRLF)。
@@ -186,7 +204,7 @@ impl<'a> Auth<'a> {
         self.access_log("認証成功");
         self.us.save("last_user", Value::String(id.clone()));
         let t = now();
-        Session { user_id: id, level: if d.edit || dev { EDIT_LEVEL } else { VIEW_LEVEL }, developer: dev, last_seen: t, checked_at: t, source: d.source }
+        Session { user_id: id, level: if d.edit || dev { EDIT_LEVEL } else { VIEW_LEVEL }, developer: dev, last_seen: t, checked_at: t, source: d.source, rights: Some(d.dict) }
     }
 
     fn expired(&self, s: &Session) -> bool {
@@ -209,12 +227,7 @@ impl<'a> Auth<'a> {
     /// いまのセッション。無ければ始める。古ければ読み直す(Python は裏のスレッド。ここではその場で)。
     pub fn ensure(&self) -> Session {
         match self.current() {
-            None => {
-                let s = self.rights_session();
-                crate::logging::info("auth", &format!("権限: {} / {} → {}({})", s.user_id, pc_name(), s.label(), s.source));
-                *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
-                s
-            }
+            None => self.sign_in(),
             Some(s) if now() - s.checked_at > RECHECK_SEC => {
                 let fresh = self.rights_session();
                 let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,12 +236,22 @@ impl<'a> Auth<'a> {
                         crate::logging::info("auth", &format!("権限が変わりました: {} → {}", cur.label(), fresh.label()));
                     }
                     cur.level = fresh.level;
+                    cur.rights = fresh.rights.clone();
+                    cur.source = fresh.source.clone();
                     cur.checked_at = now();
                 }
                 g.clone().unwrap_or(fresh)
             }
             Some(s) => s,
         }
+    }
+
+    /// 権限を引き直して、セッションを始め直す(Python `sign_in`)。
+    pub fn sign_in(&self) -> Session {
+        let s = self.rights_session();
+        crate::logging::info("auth", &format!("権限: {} / {} → {}({})", s.user_id, pc_name(), s.label(), s.source));
+        *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+        s
     }
 
     pub fn touch(&self) {

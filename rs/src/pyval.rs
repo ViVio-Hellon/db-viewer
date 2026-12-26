@@ -155,6 +155,28 @@ pub fn text_or_empty(v: &Value) -> String {
     if v.is_null() { String::new() } else { str_of(v) }
 }
 
+/// Python `str.isspace()` の 1 文字(Rust の空白に、0x1C〜0x1F を足したもの)。
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python `str.strip()`。
+pub fn strip(s: &str) -> &str {
+    s.trim_matches(is_space)
+}
+
+/// sqlite の値の Python `str()`(NULL は "")。
+pub fn sql_str(v: rusqlite::types::ValueRef<'_>) -> String {
+    use rusqlite::types::ValueRef as V;
+    match v {
+        V::Null => String::new(),
+        V::Integer(i) => i.to_string(),
+        V::Real(f) => crate::db::py_float(f),
+        V::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        V::Blob(b) => crate::db::text_of(V::Blob(b)),
+    }
+}
+
 /// DB に書く値(Python の None / int / float / str)。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PyVal {

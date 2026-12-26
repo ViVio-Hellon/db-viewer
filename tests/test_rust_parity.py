@@ -458,6 +458,15 @@ def _dump_db(path: Path) -> list:
     return out
 
 
+def _mask_times(v):
+    """記録した時刻(checked_at)は版ごとに違うので伏せる。"""
+    if isinstance(v, dict):
+        return {k: ("<t>" if k == "checked_at" and isinstance(x, (int, float)) else _mask_times(x)) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_mask_times(x) for x in v]
+    return v
+
+
 class _TwinBase(unittest.TestCase):
     RIGHTS: list[tuple] = []
 
@@ -495,7 +504,7 @@ class _TwinBase(unittest.TestCase):
         text = json.dumps(value, ensure_ascii=False)
         text = text.replace(json.dumps(str(srv.dir))[1:-1], "<dir>").replace(json.dumps(str(srv.dir.parent))[1:-1], "<side>")
         text = _STAMP.sub("<stamp>", text)
-        v = json.loads(text)
+        v = _mask_times(json.loads(text))
         if isinstance(v, dict):
             if "db_mtime" in v:
                 v["db_mtime"] = "<mtime>" if v["db_mtime"] is not None else None
@@ -506,10 +515,11 @@ class _TwinBase(unittest.TestCase):
                 err["message"] = re.sub(r"記録番号 \w+", "記録番号 <rid>", err["message"])
         return v
 
-    def both(self, path, body, *, raw=None, headers=None):
-        """両方へ同じ要求を送り、状態と答えが同じことを確かめる。"""
+    def both(self, path, body, *, raw=None, headers=None, method="POST"):
+        """両方へ同じ要求を送り、状態と答えが同じことを確かめる。body は関数でもよい(版ごとの場所を入れる)。"""
         out = []
         for srv in (self.py, self.rs):
+            b = body(srv) if callable(body) else body
             if raw is not None:
                 h = {"X-Tool-Token": srv.token, "Content-Type": "application/json", **(headers or {})}
                 req = urllib.request.Request(srv.base + path, data=raw, method="POST", headers=h)
@@ -520,8 +530,8 @@ class _TwinBase(unittest.TestCase):
                     st, b = e.code, e.read()
                 out.append((st, self._norm(srv, json.loads(b.decode("utf-8")))))
             else:
-                st, _, b = srv.get(path, method="POST", body=body, headers=headers)
-                out.append((st, self._norm(srv, b)))
+                st, _, got = srv.get(path, method=method, body=b if method == "POST" else None, headers=headers)
+                out.append((st, self._norm(srv, got)))
         self.assertEqual(out[0], out[1], f"{path} {body if raw is None else raw!r}")
         return out[0]
 
@@ -679,6 +689,175 @@ class RustParityIdleTest(unittest.TestCase):
             finally:
                 for s in servers.values():
                     s.stop()
+
+
+# ----------------------------------------------------------------------
+# R3a: ログイン・権限の画面・管理者パスワード・かんたん設定・見えない文字
+# ----------------------------------------------------------------------
+def _odd_values(db: Path) -> None:
+    """見えない文字の入った値を、両方の DB に同じに入れる。"""
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as c, c:
+        for rowid, v in ((1, "\ufeffﾊﾝﾏｰ\u00a0"), (2, " 'abc\nd "), (3, "x\x01y\u200b"), (4, "\u3000全角\u3000"), (5, "\t\r\n"),
+                         (6, "'\u2028a\x1f")):
+            c.execute("UPDATE 値いろいろ SET 名前 = ? WHERE rowid = ?", (v, rowid))
+        c.execute("UPDATE 値いろいろ SET 区分 = ' A' WHERE rowid = 1")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR3aTest(_TwinBase):
+    T = "値いろいろ"
+
+    def _html(self, path):
+        got = []
+        for srv in (self.py, self.rs):
+            st, _, b = srv.request(path, token=False)
+            html = RustParityR0Test._mask(b.decode("utf-8"), srv.token)
+            got.append((st, html.replace(str(srv.dir.parent), "<side>")))
+        if got[0] != got[1]:
+            import difflib
+            self.fail(f"{path} の HTML が違います:\n" + "\n".join(list(difflib.unified_diff(
+                got[0][1].splitlines(), got[1][1].splitlines(), "python", "rust", lineterm=""))[:60]))
+
+    def test_1_login_session_and_pages(self):
+        self._html("/login")
+        self._html("/login?next=/settings%3Fa%3D1")
+        self.both("/api/session", None, method="GET")
+        self.both("/api/login", {"next": "/x"})
+        self.both("/api/login", {})
+        self.both("/api/logout", {})
+        self.both("/api/session", None, method="GET")
+        self._html("/login")
+
+    def test_2_easy_columns_and_chars(self):
+        T = self.T
+        for kind in ("python", "rust"):
+            _odd_values(self.dbs[kind])
+        steps = [
+            ("/api/easy/rights", {}),
+            ("/api/easy/state", {}), ("/api/easy/state", {"table": T}), ("/api/easy/state", {"table": "無い"}),
+            ("/api/easy/state", {"table": "中の設定"}),
+            ("/api/easy/values", {"table": T, "column": "区分"}), ("/api/easy/values", {"table": T, "column": "無い"}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "番号", "input": "spin", "step": "0"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "無い"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "番号", "input": "x"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "click": "zz"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "click": "open", "place": "javascript:alert(1)"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "click": "open", "place": "C:\\a\\*\\{値}"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "click": "open", "place": "C:\\a\\*"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "click": "preview", "place": "C:\\a\\{無い列}_{値}"}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "区分", "input": "combo", "options": 5}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "区分", "input": "combo", "options": ["x\x01"]}]}),
+            ("/api/easy/columns", {"table": T, "rows": [{"name": "名前", "show": False}, {"name": "番号", "show": 0}]}),
+            ("/api/easy/columns", {"table": T, "rows": "x"}), ("/api/easy/columns", {"table": T, "rows": [1]}),
+            ("/api/easy/columns", {"table": "全般設定", "rows": []}),
+            ("/api/easy/columns", {"table": T, "rows": [
+                {"name": "番号", "input": "spin", "step": "０.５", "print": False},
+                {"name": "名前", "click": "open", "place": " \"\\\\srv\\共有\\{番号}_{値}.pdf\" ", "match": "text"},
+                {"name": "区分", "input": "combo", "options": "A\r\nB\n\nA\n 3 "},
+                {"name": "日付", "input": "calendar", "click": "copy", "place": "捨てる"},
+                {"name": "済", "input": "check", "show": None},
+                {"name": "数", "click": "open", "place": "https://x/?q={値}"}]}),
+            ("/api/easy/state", {"table": T}),
+            ("/api/easy/columns", {"table": T, "rows": []}),
+            ("/api/easy/char-check", {"table": T}), ("/api/easy/char-check", {"table": "無い"}),
+            ("/api/easy/char-clean", {"table": "無い"}),
+            ("/api/easy/char-clean", {"table": T}),
+            ("/api/easy/char-check", {"table": T}),
+            ("/api/easy/char-clean", {"table": T, "apostrophe": True}),
+            ("/api/easy/char-clean", {"table": T, "apostrophe": True}),
+            ("/api/easy/char-check", {"table": T}),
+            ("/api/easy/state", {"table": "作業標準管理"}),
+            ("/api/easy/retire", {}), ("/api/easy/retire", {}),
+            ("/api/easy/state", {"table": "作業標準管理"}),
+        ]
+        for path, body in steps:
+            self.both(path, body)
+        self.same_db()
+        # 保存したかんたん設定(設定ファイル)も同じ
+        import sqlite3
+        from contextlib import closing
+        easy = []
+        for kind in ("python", "rust"):
+            with closing(sqlite3.connect(self.dbs[kind].parent / "DBビューア設定.sqlite3")) as c:
+                easy.append([(r[1], r[2], r[3]) for r in c.execute('SELECT * FROM "かんたん設定" ORDER BY "表"')])
+        self.assertEqual(easy[0], easy[1])
+
+    def test_3_access_rows_and_password(self):
+        me = "Xfa-Ngyinazawa"
+        steps = [
+            ("/api/easy/access/rows", {}),
+            ("/api/easy/access/save", {"row": {"ログインID": me, "権限": "編集可"}}),
+            ("/api/easy/access/unlock", {"password": "ちがう"}),
+            ("/api/easy/access/unlock", {"password": "nisk", "extra": 1}),
+            ("/api/easy/rights", {}),
+            ("/api/easy/access/save", {"row": {"権限": "編集可"}}),
+            ("/api/easy/access/save", {"row": {"ログインID": me}}),
+            ("/api/easy/access/save", {"row": {"ログインID": "a\x01", "権限": "編集可"}}),
+            ("/api/easy/access/save", {"row": {"ログインID": me, "権限": "編集可", "有効": "はい", "備考": " 自分 "}}),
+            ("/api/easy/access/save", {"row": {"PC名": "nlm-ngy-240638", "権限": "閲覧のみ", "有効": "無効"}}),
+            ("/api/easy/access/save", {"row": {"ログインID": "だれか", "権限": "特別", "有効": 0}}),
+            ("/api/easy/access/rows", {}),
+            ("/api/easy/access/save", {"row": {"管理番号": 1, "ログインID": me, "権限": "閲覧のみ"}, "seen": {"権限": "ちがう"}}),
+            ("/api/easy/access/save", {"row": {"管理番号": "1", "ログインID": me, "権限": "閲覧のみ"}, "seen": {"権限": "編集可", "有効": 1}}),
+            ("/api/easy/rights", {}),
+            ("/api/easy/access/save", {"row": {"管理番号": 99, "ログインID": me, "権限": "編集可"}}),
+            ("/api/easy/access/delete", {"no": "x"}), ("/api/easy/access/delete", {"no": 99}),
+            ("/api/easy/access/delete", {"no": 2, "seen": {"有効": 1}}),
+            ("/api/easy/access/delete", {"no": "2", "seen": {"有効": 0, "備考": None}}),
+            ("/api/easy/access/save", {"row": {"管理番号": 1, "ログインID": me, "権限": "編集可", "有効": True}}),
+            ("/api/easy/access/rows", {}),
+            ("/api/easy/access/password", {"current": "x", "new": "abcd", "confirm": "abcd"}),
+            ("/api/easy/access/password", {"current": "nisk", "new": "abc", "confirm": "abc"}),
+            ("/api/easy/access/password", {"current": "nisk", "new": "abcd", "confirm": "abce"}),
+            ("/api/easy/access/password", {"current": "nisk", "new": "nisk", "confirm": "nisk"}),
+            ("/api/easy/access/password", {"current": "nisk", "new": "新しい鍵", "confirm": "新しい鍵"}),
+            ("/api/easy/access/unlock", {"lock": True}),
+            ("/api/easy/access/save", {"row": {"ログインID": me, "権限": "編集可"}}),
+            ("/api/easy/access/unlock", {"password": "nisk"}),
+            ("/api/easy/access/unlock", {"password": "新しい鍵"}),
+            ("/api/easy/rights", {}),
+            ("/api/easy/settings-file", {"path": "\"" + "無いフォルダ/x" + "\""}),
+            ("/api/easy/settings-file", lambda srv: {"path": str(srv.dir / "別の設定")}),
+            ("/api/easy/rights", {}),
+            ("/api/easy/settings-file", lambda srv: {"path": f' "{srv.dir.parent / "DBビューア設定.sqlite3"}" '}),
+            ("/api/easy/access/rows", {}),
+            ("/api/easy/settings-file", {"path": ""}),
+            ("/api/session", None),
+        ]
+        for path, body in steps:
+            if path == "/api/session":
+                self.both(path, None, method="GET")
+            else:
+                self.both(path, body)
+        a, b = self.records(self.py), self.records(self.rs)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+        # パスワードは記録に残さない
+        text = json.dumps(b, ensure_ascii=False)
+        self.assertNotIn("新しい鍵", text)
+        self.assertNotIn("nisk", text)
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR3aViewOnlyTest(_TwinBase):
+    RIGHTS = [("だれか", "", "編集可", 1, "")]
+
+    def test_view_only(self):
+        T = "値いろいろ"
+        for kind in ("python", "rust"):
+            _odd_values(self.dbs[kind])
+        for path, body in (("/api/easy/rights", {}), ("/api/easy/state", {"table": T}),
+                           ("/api/easy/columns", {"table": T, "rows": [{"name": "番号"}]}),
+                           ("/api/easy/char-clean", {"table": T}), ("/api/easy/char-check", {"table": T}),
+                           ("/api/easy/retire", {}), ("/api/easy/settings-file", {"path": ""}),
+                           ("/api/easy/access/rows", {}), ("/api/login", {})):
+            self.both(path, body)
+        self._html = RustParityR3aTest._html.__get__(self)
+        self._html("/login")
+        self.same_db()
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 pub const COLUMN_KINDS: [(&str, &str); 3] = [("text", "文字"), ("integer", "整数"), ("number", "数値(小数も)")];
 
-fn refuse(code: &str, msg: &str, status: StatusCode) -> Response {
+pub fn refuse(code: &str, msg: &str, status: StatusCode) -> Response {
     (status, Json(error_json(code, msg))).into_response()
 }
 
@@ -118,7 +118,7 @@ pub const MSG_NO_LEVEL: &str = "閲覧のみの権限です。直すには、設
 type St2 = crate::web::AppState;
 
 /// Python `request.get_json(silent=True) or {}`。JSON でない・空なら {}。辞書でない値は Python では .get で落ちる(500)。
-fn body_obj(headers: &HeaderMap, body: &[u8]) -> Result<serde_json::Map<String, Value>, String> {
+pub fn body_obj(headers: &HeaderMap, body: &[u8]) -> Result<serde_json::Map<String, Value>, String> {
     let ct = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if !(mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))) {
@@ -140,7 +140,7 @@ fn body_obj(headers: &HeaderMap, body: &[u8]) -> Result<serde_json::Map<String, 
     }
 }
 
-fn truthy(v: Option<&Value>) -> bool {
+pub fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -152,7 +152,7 @@ fn truthy(v: Option<&Value>) -> bool {
 }
 
 /// Python `str(body.get(k) or default)`。
-fn str_or(m: &serde_json::Map<String, Value>, k: &str, default: &str) -> String {
+pub fn str_or(m: &serde_json::Map<String, Value>, k: &str, default: &str) -> String {
     let v = m.get(k);
     if truthy(v) { crate::pyval::str_of(v.unwrap()) } else { default.to_string() }
 }
@@ -174,7 +174,7 @@ fn dict_items(v: Option<&Value>) -> Vec<(String, Value)> {
 }
 
 /// Python `_open`: DB と設定テーブル。開けなければ断り。
-fn open(st: &St2) -> Result<(Connection, Setup), Response> {
+pub fn open(st: &St2) -> Result<(Connection, Setup), Response> {
     let sh = Shared::new(&st.settings, &st.conf);
     let conn = connect(&sh.db_path()).map_err(|e| refuse("db_not_found", &e.0, StatusCode::CONFLICT))?;
     match crate::setup::load_setup_full(&conn, &st.settings) {
@@ -184,7 +184,7 @@ fn open(st: &St2) -> Result<(Connection, Setup), Response> {
     }
 }
 
-fn level(st: &St2) -> i64 {
+pub fn level(st: &St2) -> i64 {
     Auth::new(&st.settings, &st.conf).level()
 }
 
@@ -208,7 +208,7 @@ fn shown(conn: &Connection, sf: &SettingsFile, table: &str) -> Vec<String> {
     crate::simple::load(conn, sf, table).into_iter().filter(|c| c.show).map(|c| c.name).collect()
 }
 
-fn user_of(st: &St2) -> String {
+pub fn user_of(st: &St2) -> String {
     let _ = st;
     match crate::auth::current_session() {
         Some(s) if !s.user_id.is_empty() => s.user_id,
