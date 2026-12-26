@@ -208,6 +208,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/settings/dbs/save", post(crate::settings_page::api_dbs_save))
         .route("/api/settings/dbs/delete", post(crate::settings_page::api_dbs_delete))
         .route("/api/fs/list", get(crate::settings_page::api_fs_list))
+        .route("/api/file/preview", get(crate::files::api_preview))
+        .route("/api/file/check", post(crate::files::api_check))
+        .route("/api/file/open", post(crate::files::api_open))
+        .route("/api/easy/try-place", post(crate::files::api_try_place))
         .route("/api/dist/state", get(crate::settings_page::api_dist_state))
         .route("/api/dist/export", post(crate::settings_page::api_dist_export))
         .route("/api/dist/reapply", post(crate::settings_page::api_dist_reapply))
@@ -403,6 +407,11 @@ pub fn query_param(q: Option<&str>, key: &str) -> String {
     String::new()
 }
 
+/// 問いの名前・値(`+` は空白)。
+pub fn form_decode(s: &str) -> String {
+    percent_decode(&s.replace('+', " "))
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -435,6 +444,7 @@ fn is_known_route(path: &str) -> bool {
         || path.starts_with("/api/settings/")
         || path.starts_with("/api/fs/")
         || path.starts_with("/api/dist/")
+        || path.starts_with("/api/file/")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {

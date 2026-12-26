@@ -336,10 +336,15 @@ pub fn install_capture() {
 }
 
 pub fn capture(logger: &str, level: &str, msg: &str, module: &str) {
+    capture_keyed(logger, level, msg, module, msg)
+}
+
+/// 間引く鍵を文の型(Python の `record.msg`: 値を入れる前の文)で決める。値が違っても同じ警告は 1 分に 1 度。
+pub fn capture_keyed(logger: &str, level: &str, msg: &str, module: &str, template: &str) {
     if !CAPTURE_ON.load(std::sync::atomic::Ordering::SeqCst) || logger.starts_with("dbviewer.trace") {
         return;
     }
-    let key = (logger.to_string(), msg.to_string());
+    let key = (logger.to_string(), template.to_string());
     let skipped = {
         let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Default::default);

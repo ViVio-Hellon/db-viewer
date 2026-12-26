@@ -1,6 +1,6 @@
 //! かんたん設定と見えない文字(Python 版 `app/routes/easy.py`・`dbviewer/easy_setup.py`・`dbviewer/char_check.py`、
 //! `simple_table.validate`・`save`)。
-//! `/api/easy/try-place`(場所の決まりを本当に探して試す)はファイルを探す部品と一緒に R4 で移す。
+//! `/api/easy/try-place`(場所の決まりを本当に探して試す)は `files.rs`。
 
 use crate::db::{column_names, decl_types, q, table_exists, table_names, text_of, user_tables, SETTING_SUFFIX};
 use crate::list::{body_obj, open, refuse, str_or, truthy};
@@ -31,9 +31,9 @@ const PLACE_MARK: &str = "{値}";
 const CLICKS: [(&str, &str); 4] = [("", "なし"), ("copy", "値をコピー"), ("open", "現物を開く(Excel・Word・PDF・URL)"), ("preview", "プレビュー(アプリの窓の中で見る)")];
 const MATCHES: [(&str, &str); 2] = [("", "同じ名前"), (MATCH_TEXT, "文字列で探す(名前の中にこの文字があれば)")];
 
-static URL_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://[^\s]+\n?\z").unwrap());
-static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.\-]*:").unwrap());
-static DRIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z]:[\\/]|^\\\\").unwrap());
+pub static URL_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://[^\s]+\n?\z").unwrap());
+pub static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.\-]*:").unwrap());
+pub static DRIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z]:[\\/]|^\\\\").unwrap());
 static ROW_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([^{}]+)\}").unwrap());
 
 struct EasyResult {
@@ -140,7 +140,7 @@ pub fn name_key(name: &str) -> String {
     crate::vba::casefold(&t)
 }
 
-fn place_problem(place: &str) -> &'static str {
+pub fn place_problem(place: &str) -> &'static str {
     if place.is_empty() || !place.contains('*') || URL_OK.is_match(place) {
         return "";
     }
@@ -156,7 +156,7 @@ fn place_problem(place: &str) -> &'static str {
     ""
 }
 
-fn row_marks(place: &str) -> Vec<String> {
+pub fn row_marks(place: &str) -> Vec<String> {
     ROW_MARK.captures_iter(place).map(|c| c[1].to_string()).filter(|m| m != "値").collect()
 }
 
@@ -362,6 +362,11 @@ fn retire_vba(st: &AppState, conn: &Connection, sf: &SettingsFile, level: i64, u
 // 見えない文字(Python `char_check`)
 // ------------------------------------------------------------------
 const MAX_FINDINGS: usize = 500;
+
+/// 見えない文字か(Python `char_check.INVISIBLE` にある字)。
+pub fn is_invisible(c: char) -> bool {
+    invisible(c).is_some()
+}
 
 fn invisible(c: char) -> Option<&'static str> {
     Some(match c {

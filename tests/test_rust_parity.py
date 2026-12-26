@@ -513,7 +513,7 @@ class _TwinBase(unittest.TestCase):
                 side.mkdir()
                 db = _make_db(side)
                 sf = side / "DBビューア設定.sqlite3"
-                _make_settings_file(sf, {(db, "値いろいろ"): EASY_W}, cls.RIGHTS)
+                _make_settings_file(sf, {(db, "値いろいろ"): EASY_W, **cls._extra(side, db)}, cls.RIGHTS)
                 cfg = side / "user_config.json"
                 cfg.write_text(json.dumps({"db_path": str(db), "settings_file": str(sf)}, ensure_ascii=False, indent=2),
                                encoding="utf-8")
@@ -525,6 +525,11 @@ class _TwinBase(unittest.TestCase):
             cls._tmp.cleanup()
             raise
         cls.py, cls.rs = cls.servers["python"], cls.servers["rust"]
+
+    @classmethod
+    def _extra(cls, side: Path, db: Path) -> dict:
+        """版ごとに表・ファイルを足す口(かんたん設定の {(db, 表): 列の設定} を返す)。"""
+        return {}
 
     @classmethod
     def tearDownClass(cls):
@@ -1078,6 +1083,134 @@ class RustParityR3bViewOnlyTest(_TwinBase):
             else:
                 self.both(path, body)
         RustParityR3aTest._html(self, "/settings")
+
+# ----------------------------------------------------------------------
+# R4a: ファイルを探す・開く・プレビュー(Office 以外)・場所の決まりを試す
+# ----------------------------------------------------------------------
+WORK_EASY = {
+    "作業NO": {"click": "preview", "place": "資料/{値}"},
+    "作業名": {"click": "open", "place": "資料/{作業NO}_{値}"},
+    "資料": {"input": "file"},
+    "URL": {"click": "open", "place": "https://example.com/q?x={値}"},
+}
+WORK_ROWS = [
+    ("0-1-1", "ハンマーの取り扱い", "資料/0-1-1_ハンマーの取り扱い.pdf", "a b&c"),
+    ("0-1-2", "全角名", "資料/メモ.txt", ""),
+    ("0-1-3", "二か所", "資料/sjis.log", None),
+    ("0-1-4_x", "似た名前", "資料/絵.gif", None),
+    ("\ufeff0-1-5\u00a0", "見えない文字", "資料/readme.zip", None),
+    ("9-9-9", "無い", "資料/無い.pdf", None),
+    ("0-1-6", "拡張子なし", "資料/名前だけ", None),
+]
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR4aTest(_TwinBase):
+    @classmethod
+    def _extra(cls, side, db):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("CREATE TABLE 作業 (作業NO TEXT, 作業名 TEXT, 資料 TEXT, URL TEXT)")
+            c.executemany("INSERT INTO 作業 VALUES (?,?,?,?)", WORK_ROWS)
+        d = side / "資料"
+        files = {
+            "0-1-1_ハンマーの取り扱い.pdf": b"%PDF-1.4 hammer",
+            "０－１－２.pdf": b"%PDF-1.4 zenkaku",
+            "メモ.txt": "\ufeffメモです\n二行目".encode("utf-8"),
+            "sjis.log": "シフトJISの記録".encode("cp932"),
+            "絵.gif": b"GIF89a\x01\x00",
+            "readme.zip": b"PK",
+            "名前だけ": b"x",
+            "上/0-1-3.pdf": b"%PDF-1.4 up",
+            "下/深い/0-1-3.pdf": b"%PDF-1.4 down",
+            "0-1-3.txt": b"same folder text",
+            "0-1-4 ハンマー.pdf": b"%PDF-1.4 near",
+            "0-1-4-2.pdf": b"%PDF-1.4 other",
+            "0-1-6_拡張子なし.pdf": b"%PDF-1.4 six",
+            "~$0-1-6_拡張子なし.pdf": b"lock",
+            ".隠し/0-1-1.pdf": b"%PDF-1.4 hidden",
+        }
+        for i, (name, data) in enumerate(sorted(files.items())):
+            f = d / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+            os.utime(f, (1_760_000_000 + i * 60, 1_760_000_000 + i * 60))
+        return {(db, "作業"): WORK_EASY}
+
+    def raw_both(self, path):
+        """プレビュー(HTML・PDF・画像・テキスト)の答え: 状態・種類・中身(版ごとの場所は伏せる)。"""
+        got = []
+        for srv in (self.py, self.rs):
+            p = path(srv) if callable(path) else path
+            st, hd, b = srv.request(p)
+            try:
+                text = _mask_dirs(srv, b.decode("utf-8"))
+            except UnicodeDecodeError:
+                text = b
+            got.append((st, hd.get("content-type"), hd.get("content-disposition"), hd.get("x-content-type-options"), text))
+        self.assertEqual(got[0], got[1], path if not callable(path) else "(版ごとの場所)")
+        return got[0]
+
+    def test_1_check_open_preview(self):
+        rowid = {r[0]: i + 1 for i, r in enumerate(WORK_ROWS)}
+        T = "作業"
+        steps = []
+        for col, val in (("作業NO", "0-1-1"), ("作業NO", "0-1-2"), ("作業NO", "0-1-3"), ("作業NO", "0-1-4_x"),
+                         ("作業NO", "0-1-5"), ("作業NO", "9-9-9"), ("作業NO", "無い値"), ("作業NO", "0-1-6"),
+                         ("資料", "資料/0-1-1_ハンマーの取り扱い.pdf"), ("資料", "資料/readme.zip"), ("資料", "資料/名前だけ"),
+                         ("資料", "資料/無い.pdf"), ("URL", "a b&c"), ("作業名", "ハンマーの取り扱い"), ("作業名", "拡張子なし"),
+                         ("無い列", "x"), ("作業名", "")):
+            rid = rowid.get(next((r[0] for r in WORK_ROWS if col in ("作業NO",) and r[0].strip("\ufeff\u00a0") == val), ""), None)
+            steps.append({"table": T, "column": col, "value": val, "rowid": rid})
+        for b in steps:
+            self.both("/api/file/check", b)
+            self.both("/api/file/check", {**b, "need": "open"})
+            self.both("/api/file/open", b)
+        # {作業NO} を使う列は行が要る
+        self.both("/api/file/check", {"table": T, "column": "作業名", "value": "ハンマーの取り扱い", "rowid": 1})
+        self.both("/api/file/check", {"table": T, "column": "作業名", "value": "ハンマーの取り扱い", "rowid": 2})
+        self.both("/api/file/check", {"table": T, "column": "作業名", "value": "ハンマーの取り扱い", "rowid": 99})
+        self.both("/api/file/check", {"table": T, "column": "作業名", "value": "ハンマーの取り扱い", "rowid": "x"})
+        self.both("/api/file/check", {"table": T, "column": "作業NO", "value": 7})
+        self.both("/api/file/check", {"table": T, "column": "作業NO", "value": "0-1-3", "pick": "上/0-1-3.pdf"})
+        self.both("/api/file/check", {"table": T, "column": "作業NO", "value": "0-1-3", "pick": "どこにもない"})
+        self.both("/api/file/open", {"table": T, "column": "作業名", "value": "ハンマーの取り扱い", "rowid": 1,
+                                     "pick": "0-1-1_ハンマーの取り扱い.pdf"})
+        for q in ("table=作業&column=資料&value=資料/0-1-1_ハンマーの取り扱い.pdf",
+                  "table=作業&column=資料&value=資料/メモ.txt", "table=作業&column=資料&value=資料/sjis.log",
+                  "table=作業&column=資料&value=資料/絵.gif", "table=作業&column=資料&value=資料/readme.zip",
+                  "table=作業&column=資料&value=資料/名前だけ", "table=作業&column=資料&value=資料/無い.pdf",
+                  "table=作業&column=作業NO&value=0-1-3", "table=作業&column=作業NO&value=0-1-3&pick=下/深い/0-1-3.pdf&go=1",
+                  "table=作業&column=作業NO&value=0-1-4_x", "table=作業&column=作業NO&value=0-1-2",
+                  "table=作業&column=URL&value=a b%26c", "table=作業&column=作業名&value=ハンマーの取り扱い&rowid=1",
+                  "table=作業&column=作業名&value=ハンマーの取り扱い", "table=無い&column=x&value=y", "column=資料"):
+            self.raw_both("/api/file/preview?" + "&".join(k + "=" + _q(v) for k, v in
+                                                            (pair.split("=", 1) for pair in q.split("&"))))
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreater(len(a), 30)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def test_2_try_place(self):
+        T = "作業"
+        for body in ({"table": T, "column": "作業NO", "place": "資料/{値}"},
+                     {"table": T, "column": "作業NO", "place": "資料/{値}", "match": "text"},
+                     {"table": T, "column": "作業NO", "place": " 資料/{値}* "},
+                     {"table": T, "column": "作業名", "place": "資料/{作業NO}_{値}"},
+                     {"table": T, "column": "作業名", "place": "資料/{作業NO}_*"},
+                     {"table": T, "column": "作業名", "place": "資料/*"},
+                     {"table": T, "column": "作業名", "place": "資料/*/{値}"},
+                     {"table": T, "column": "作業名", "place": "資料/{無い列}"},
+                     {"table": T, "column": "URL", "place": "https://example.com/{値}"},
+                     {"table": T, "column": "作業名", "place": "/無い/フォルダ/{作業NO}"},
+                     {"table": T, "column": "作業名", "place": "資料/無い段/{作業NO}"},
+                     {"table": T, "column": "作業NO", "place": "javascript:{値}"},
+                     {"table": T, "column": "無い", "place": "x"},
+                     {"table": "空の表", "column": "x", "place": "{値}"}):
+            self.both("/api/easy/try-place", body)
+
 
 if __name__ == "__main__":
     unittest.main()

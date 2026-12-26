@@ -188,6 +188,12 @@ pub fn warn(name: &str, msg: &str) {
     write(name, "WARNING", msg);
     crate::trace::capture(&logger_name(name), "WARN", msg, name);
 }
+
+/// WARNING(記録に拾うとき、間引く鍵は文の型 `template`。Python の `log.warning("…%s…", 値)` と同じ)。
+pub fn warn_fmt(name: &str, template: &str, msg: &str) {
+    write(name, "WARNING", msg);
+    crate::trace::capture_keyed(&logger_name(name), "WARN", msg, name, template);
+}
 pub fn error(name: &str, msg: &str) {
     write(name, "ERROR", msg);
     crate::trace::capture(&logger_name(name), "ERROR", msg, name);

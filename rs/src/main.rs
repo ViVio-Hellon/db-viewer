@@ -6,6 +6,9 @@
 
 mod access;
 mod db_files;
+mod difflib;
+mod files;
+mod local_paths;
 mod distribution;
 mod fs_browse;
 mod settings_page;
