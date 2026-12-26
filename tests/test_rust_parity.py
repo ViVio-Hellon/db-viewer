@@ -1030,7 +1030,13 @@ class RustParityR3bTest(_TwinBase):
                         text = re.sub(r'"pbkdf2\$[^"]+"', '"<pw>"', text)
                         got[f.name] = text
                     files.append(got)
-                self.assertEqual(files[0], files[1])
+                if files[0] != files[1]:
+                    import difflib
+                    lines = []
+                    for name in sorted(set(files[0]) | set(files[1])):
+                        lines += difflib.unified_diff(files[0].get(name, "").splitlines(), files[1].get(name, "").splitlines(),
+                                                      f"python/{name}", f"rust/{name}", lineterm="")
+                    self.fail("配布設定のファイルが違います:\n" + "\n".join(lines[:80]))
                 self.assertEqual(sorted(files[0]), ["はじめに読む.txt", "設定.json", "設定ファイル.json"])
                 self.assertIn('"接続先": [', files[0]["設定ファイル.json"])
         a, b = self.records(self.py), self.records(self.rs)
