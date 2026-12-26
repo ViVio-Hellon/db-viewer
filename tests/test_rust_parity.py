@@ -470,9 +470,10 @@ def _mask_times(v):
 
 def _mask_dirs(srv, text):
     """版ごとの場所を <dir>・<side> に伏せる。そのままの形・JSON で逃がした形(Windows の \\ は \\\\ になる)・
-    本当の場所(Windows の短い名前 RUNNER~1 を長い名前に戻した形)のどれでも。"""
+    本当の場所(Windows の短い名前 RUNNER~1 を長い名前に戻した形)・小文字の形(normcase)のどれでも。"""
     for path, mark in ((srv.dir, "<dir>"), (srv.dir.parent, "<side>")):
         forms = {str(path), str(path.resolve())}
+        forms |= {os.path.normcase(f) for f in forms}        # Windows は小文字の形も(かんたん設定の DB の列)
         for form in sorted(forms, key=len, reverse=True):
             text = text.replace(json.dumps(form)[1:-1], mark).replace(form, mark)
     return text
