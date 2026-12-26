@@ -213,6 +213,17 @@ pub fn router(state: Shared) -> Router {
         .route("/api/settings/table-refresh", post(crate::table_bring::api_refresh))
         .route("/api/settings/accdb-import", post(crate::accdb::api_import))
         .route("/api/jobs", get(crate::jobs::api_jobs))
+        .route("/record", get(crate::record::page))
+        .route("/master", get(crate::record::to_list))
+        .route("/browse", get(crate::record::to_list))
+        .route("/api/record/form", post(crate::record::api_form))
+        .route("/api/record/execute", post(crate::record::api_execute))
+        .route("/api/record/choices", post(crate::record::api_choices))
+        .route("/api/record/new-code", post(crate::record::api_new_code))
+        .route("/api/record/open-file", post(crate::record::api_open_file))
+        .route("/api/record/icon", get(crate::record::api_icon))
+        .route("/api/list/cell", post(crate::record::api_cell))
+        .route("/api/list/value", post(crate::record::api_value))
         .route("/api/fs/list", get(crate::settings_page::api_fs_list))
         .route("/api/file/preview", get(crate::files::api_preview))
         .route("/api/file/check", post(crate::files::api_check))
@@ -451,12 +462,13 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_known_route(path: &str) -> bool {
-    matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout" | "/api/jobs") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
+    matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout" | "/api/jobs" | "/record" | "/master" | "/browse") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
         || path == "/settings"
         || path.starts_with("/api/settings/")
         || path.starts_with("/api/fs/")
         || path.starts_with("/api/dist/")
         || path.starts_with("/api/file/")
+        || path.starts_with("/api/record/")
         || matches!(path, "/api/export" | "/api/export/settings" | "/api/export/open" | "/api/print" | "/report/preview" | "/api/report/run")
 }
 

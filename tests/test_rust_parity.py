@@ -1783,5 +1783,157 @@ class RustParityR6bTest(_TwinBase):
         return self.both(path, None, method="GET")
 
 
+# ----------------------------------------------------------------------
+# R7: VBA 版の道(レコード画面・一覧の 1 マスの直し)
+# ----------------------------------------------------------------------
+R7_CONV = [
+    ("作業名", "登録条件", "必須"), ("担当", "入力形式", "m担当マスタ"),
+    ("区分", "入力形式", "s区分マスタ"), ("区分", "マスタ結合", "区分マスタ/区分/区分名"), ("区分", "参照形式", "連動"),
+    ("更新者", "入力形式", "#UPUSER#"), ("登録者", "入力形式", "#NEWUSER#"), ("更新日", "入力形式", "#UPDATE#"),
+    ("登録日", "入力形式", "#NEWDATE#"), ("完了日", "入力形式", "calender@過去"), ("RA", "入力形式", "数値1/0/10/1"),
+    ("文書番号", "参照形式", "PDF//文書"), ("危険源分析", "参照形式", "ICON//絵"), ("A", "入力形式", "数値変換"),
+    ("B", "表示", "金額"), ("課長承認", "入力形式", "$CoinInputFm/a,b"), ("C", "入力形式", "フォルダ"), ("C", "参照形式", "TXT//資料"),
+    ("Ⅰ", "履歴", "H_作業"), ("PC化", "入力形式", "#VIEW#"), ("完了", "入力形式", "ぜんぜん違う"), ("危険度分類ランク", "入力形式", "/3"),
+]
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR7Test(_TwinBase):
+    @classmethod
+    def _extra(cls, side, db):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(db)) as c, c:
+            for item, col, val in R7_CONV:
+                c.execute(f'UPDATE 作業標準管理_設定 SET "{col}" = ? WHERE 項目名 = ?', (val, item))
+            c.execute("CREATE TABLE 担当マスタ (管理番号 INTEGER, 担当マスタ TEXT, 所属 TEXT)")
+            c.executemany("INSERT INTO 担当マスタ VALUES (?,?,?)", [(1, "田中", "1課"), (2, "鈴木", "2課")])
+            c.execute("CREATE TABLE 区分マスタ (管理番号 INTEGER, 区分 TEXT, 区分名 TEXT)")
+            c.execute("INSERT INTO 区分マスタ SELECT DISTINCT rowid, 区分, '名:' || 区分 FROM 作業標準管理 GROUP BY 区分")
+            c.execute("CREATE TABLE H_作業 (管理番号 INTEGER, モード TEXT, 元データ TEXT, 変更前 TEXT, 変更後 TEXT, 追加 TEXT, "
+                      "削除 TEXT, 修正元 TEXT, 修正者 TEXT, 修正日 TEXT)")
+            c.execute("UPDATE 作業標準管理 SET 危険源分析 = 'a,b,無い' WHERE 管理番号 = 1")
+            c.execute("UPDATE 作業標準管理 SET B = '1234.5' WHERE 管理番号 IN (1, 2)")
+        for sub, names in (("文書", ["x.pdf"]), ("絵", ["a.jpg", "b.jpg", "c.png"]), ("資料", ["メモ.txt", "二つ.名前.txt", "外.csv"])):
+            (side / sub).mkdir()
+            for n in names:
+                (side / sub / n).write_bytes(b"\xff\xd8 fake image" if n.endswith((".jpg", ".png")) else b"x")
+        (side.parent / f"{side.name}外の.jpg").write_bytes(b"x")
+        return {}
+
+    def get_both(self, path):
+        return self.both(path, None, method="GET")
+
+    def both_masked(self, path, body):
+        """自動項目の日時(いま)は版ごとに違うので伏せて比べる。"""
+        got = []
+        for srv in (self.py, self.rs):
+            b = body(srv) if callable(body) else body
+            st, _, r = srv.get(path, method="POST", body=b)
+            t = re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", json.dumps(self._norm(srv, r), ensure_ascii=False))
+            got.append((st, json.loads(t)))
+        if got[0] != got[1]:
+            self.fail(f"{path} {str(body)[:200]}\n" + "\n".join(_diff_lines(got[0], got[1])[:40]))
+        return got[0]
+
+    def test_1_record(self):
+        for q in ("", "?mode=" + _q("新規"), "?mode=" + _q("修正") + "&key=3&click=DblClick", "?mode=" + _q("<x>") + "&key=" + _q('"') + "&click=a"):
+            RustParityR3aTest._html(self, "/record" + q)
+        for p in ("/master", "/browse"):
+            got = [srv.request(p) for srv in (self.py, self.rs)]          # 転送は自動でたどる → 一覧の画面
+            self.assertEqual([g[0] for g in got], [200, 200])
+            self.assertIn(b"<title>", got[1][2])
+        F, X = "/api/record/form", "/api/record/execute"
+        for b in ({}, {"mode": "参照", "key": "1"}, {"mode": "参照", "key": "2"}, {"mode": "新規"}, {"mode": "修正", "key": "3"},
+                  {"mode": "削除", "key": "1"}, {"mode": "修正"}, {"mode": "修正", "key": "9999"},
+                  {"mode": "参照", "key": "1", "list_keys": [5, "4", 5, 3]},
+                  {"mode": "参照", "key": "1", "list_sql": "SELECT * FROM 作業標準管理 WHERE 管理番号 < 5 ORDER BY 管理番号 DESC"},
+                  {"mode": "参照", "key": "1", "list_sql": "SELECT だめ"}, {"mode": "知らない", "key": "1"}):
+            self.both_masked(F, b)
+        form = self.both_masked(F, {"mode": "修正", "key": "3"})[1]
+        orig = {f["name"]: f["value"] for f in self.py.get(F, method="POST", body={"mode": "修正", "key": "3"})[2]["fields"]}
+        self.rs.get(F, method="POST", body={"mode": "修正", "key": "3"})        # 記録の行を揃える(両方に同じ要求)
+        new = self.both_masked(F, {"mode": "新規"})[1]
+        for b in ({}, {"mode": "参照", "key": "1"}, {"mode": "新規", "values": {"作業名": ""}},
+                  {"mode": "新規", "key": new["key"], "values": {"作業名": "新しい作業", "A": "１２", "完了日": "2099/1/1"}},
+                  {"mode": "新規", "key": new["key"], "values": {"作業名": "新しい作業", "A": "１２", "Ⅰ": "3"}},
+                  {"mode": "新規", "key": new["key"], "values": {"作業名": "新しい作業", "A": "x", "Ⅰ": "3"}, "confirmed": True, "answer": False},
+                  {"mode": "新規", "key": new["key"], "values": {"作業名": "新しい作業", "A": "x", "Ⅰ": "3", "区分": "A"}, "confirmed": True, "answer": True},
+                  {"mode": "修正", "key": "3", "values": orig, "originals": orig},
+                  {"mode": "修正", "key": "3", "values": {**orig, "Ⅰ": "9", "担当": "田中,鈴木"}, "originals": orig},
+                  {"mode": "修正", "key": "3", "values": {**orig, "Ⅰ": "9", "担当": "田中,鈴木"}, "originals": orig, "confirmed": True, "answer": True},
+                  {"mode": "修正", "key": "3", "values": {**orig, "Ⅰ": "8"}, "originals": orig, "confirmed": True, "answer": True},
+                  {"mode": "削除", "key": "5"}, {"mode": "削除", "key": "5", "confirmed": True, "answer": True},
+                  {"mode": "削除", "key": "5", "confirmed": True, "answer": True}, {"mode": "修正", "key": ""}):
+            self.both_masked(X, b)
+        C = "/api/record/choices"
+        for b in ({}, {"kind": "master", "name": "担当マスタ"}, {"kind": "master", "name": "担当マスタ", "parent": "MF2", "multi": 1},
+                  {"kind": "master", "name": "無い"}, {"kind": "link", "ms_join": "区分マスタ/区分/区分名"}, {"kind": "link", "ms_join": "区分マスタ"},
+                  {"kind": "field"}, {"kind": "field", "list_sql": "SELECT 管理番号, 作業名 AS 名 FROM 作業標準管理"},
+                  {"kind": "field", "list_sql": "だめ"}, {"kind": "folder", "dsp_type": "TXT//資料"}, {"kind": "folder", "dsp_type": "PDF"}):
+            self.both(C, b)
+        for b in ({}, {"date": "だめ"}, {"date": "2024/3/28", "field": "文書番号"}, {"date": "2024-03-28", "field": "文書番号", "current": "20240328001"}):
+            self.both("/api/record/new-code", b)
+        self.sql_both("UPDATE 作業標準管理 SET 文書番号 = '20240328001' WHERE 管理番号 = 1",
+                      "UPDATE 作業標準管理 SET 文書番号 = '20240328003' WHERE 管理番号 = 2")
+        for b in ({"date": "2024/3/28", "field": "文書番号"}, {"date": "2024/3/28", "field": "文書番号", "current": "20240328002"}):
+            self.both("/api/record/new-code", b)
+        self.both("/api/record/open-file", lambda srv: {"dir": str(srv.dir.parent / "文書"), "name": "無い", "kind": "pdf"})
+        if os.name != "nt":
+            self.both("/api/record/open-file", lambda srv: {"dir": str(srv.dir.parent / "文書"), "name": "x", "kind": "pdf"})
+        for path in (lambda srv: "/api/record/icon?path=" + _q(str(srv.dir.parent / "絵" / "a.jpg")),
+                     lambda srv: "/api/record/icon?path=" + _q(str(srv.dir.parent / "絵" / "無い.jpg")),
+                     lambda srv: "/api/record/icon?path=" + _q(str(srv.dir.parent / "資料" / "メモ.txt")),
+                     lambda srv: "/api/record/icon?path=" + _q(str(srv.dir.parent.parent / f"{srv.dir.parent.name}外の.jpg"))):
+            got = []
+            for srv in (self.py, self.rs):
+                st, hd, raw = srv.request(path(srv))
+                got.append((st, hd.get("content-type"), raw if st == 200 else json.loads(raw)))
+            self.assertEqual(got[0], got[1])
+
+    def sql_both(self, *stmts):
+        RustParityR5bTest.sql_both(self, *stmts)
+
+    def test_2_cells_and_db(self):
+        L, V = "/api/list/cell", "/api/list/value"
+        for b in ({}, {"key": "x", "column": "作業名"}, {"key": "1", "column": "管理番号"}, {"key": "1", "column": "無い列"},
+                  {"key": "1", "column": "登録者"}, {"key": "1", "column": "PC化"}, {"key": "1", "column": "課長承認"},
+                  {"key": "1", "column": "完了"}, {"key": "9999", "column": "作業名", "seen": ""},
+                  {"key": "1", "column": "作業名", "value": "直した", "seen": "ちがう"}):
+            self.both_masked(L, b)
+        v = self.both(V, {"key": "1", "column": "作業名"})[1]
+        for b in ({"key": "1", "column": "作業名", "value": v.get("value"), "seen": v.get("value")},
+                  {"key": "1", "column": "作業名", "value": "直した", "seen": v.get("value")},
+                  {"key": "1", "column": "作業名", "value": "", "seen": "直した"},
+                  {"key": " 1 ", "column": "B", "value": "１,５００", "seen": "1,235"},
+                  {"key": "2", "column": "B", "value": "2000", "seen": "1234.5"},
+                  {"key": "2", "column": "Ⅰ", "value": "7", "seen": None}, {"key": "-1", "column": "作業名", "value": "a", "seen": ""}):
+            self.both_masked(L, b)
+        for b in ({}, {"key": "1", "column": "B"}, {"key": "1", "column": "無い"}, {"key": "x", "column": "B"}, {"key": "99999", "column": "B"}):
+            self.both(V, b)
+
+        def dump(kind):
+            t = json.dumps(_dump_db(self.dbs[kind]), ensure_ascii=False, default=lambda b: b.hex())
+            return re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", t)
+        self.assertEqual(dump("python"), dump("rust"))
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") == "cell.save"]), 10)
+        for x, y in zip(a, b):
+            self.assertEqual(json.loads(re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", json.dumps(x, ensure_ascii=False))),
+                             json.loads(re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", json.dumps(y, ensure_ascii=False))))
+        self.assertEqual(len(a), len(b))
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR7ViewOnlyTest(_TwinBase):
+    RIGHTS = [("だれか", "", "編集可", 1, "")]
+
+    def test_view_only(self):
+        for b in ({"mode": "修正", "key": "1"}, {"mode": "修正", "key": "1", "click": "DblClick"}, {"mode": "新規"}, {"mode": "参照", "key": "1"}):
+            self.both("/api/record/form", b)
+        self.both("/api/record/execute", {"mode": "修正", "key": "1"})
+        self.both("/api/list/cell", {"key": "1", "column": "作業名", "value": "x", "seen": ""})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ mod source_db;
 mod table_bring;
 mod export;
 mod printing;
+mod record;
 mod reports;
 mod sql_builder;
 mod files;

@@ -66,6 +66,12 @@ pub struct ConvRow {
     pub ind_type: String,
     /// ソート("ASC" / "DESC")
     pub sort: String,
+    /// 文字色設定
+    pub color: String,
+    /// 登録条件("必須")
+    pub reg_con: String,
+    /// 履歴(H_ テーブル名)
+    pub his_rec: String,
 }
 
 pub struct Conv {
@@ -91,7 +97,7 @@ pub fn load_conv_checked(conn: &Connection, table: &str) -> Result<Conv, String>
                 None => return Err(format!("ValueError: could not convert string to float: {}", crate::pyval::repr(&serde_json::Value::String(no.clone())))),
             }
         }
-        out.push(ConvRow { item: g(r, ITEM_NAME), input_type: g(r, "入力形式"), ms_join: g(r, "マスタ結合"), add_ind: g(r, "追加表示"), dsp_type: g(r, "参照形式"), ind_type: g(r, "表示"), sort: g(r, "ソート") });
+        out.push(ConvRow { item: g(r, ITEM_NAME), input_type: g(r, "入力形式"), ms_join: g(r, "マスタ結合"), add_ind: g(r, "追加表示"), dsp_type: g(r, "参照形式"), ind_type: g(r, "表示"), sort: g(r, "ソート"), color: g(r, "文字色設定"), reg_con: g(r, "登録条件"), his_rec: g(r, "履歴") });
     }
     Ok(Conv { rows: out, format_ok: CONV_NEED.iter().all(|n| fj.get(*n).copied().unwrap_or(0) != 0) })
 }
