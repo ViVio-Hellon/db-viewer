@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -467,6 +468,26 @@ def _mask_times(v):
     return v
 
 
+def _diff_lines(a, b, p=""):
+    """違うところだけを短く(python | rust)。"""
+    if type(a) is not type(b):
+        return [f"{p}: {a!r:.300} | {b!r:.300}"]
+    if isinstance(a, dict):
+        out = []
+        for k in sorted(set(a) | set(b), key=str):
+            if k not in a or k not in b:
+                out.append(f"{p}.{k}: {'あり' if k in a else '無し'} | {'あり' if k in b else '無し'}")
+            else:
+                out += _diff_lines(a[k], b[k], f"{p}.{k}")
+        return out
+    if isinstance(a, (list, tuple)):
+        out = [f"{p}: 長さ {len(a)} | {len(b)}"] if len(a) != len(b) else []
+        for i, (x, y) in enumerate(zip(a, b)):
+            out += _diff_lines(x, y, f"{p}[{i}]")
+        return out
+    return [] if a == b else [f"{p}: {a!r:.300} | {b!r:.300}"]
+
+
 class _TwinBase(unittest.TestCase):
     RIGHTS: list[tuple] = []
 
@@ -520,9 +541,10 @@ class _TwinBase(unittest.TestCase):
         out = []
         for srv in (self.py, self.rs):
             b = body(srv) if callable(body) else body
+            path_of = path(srv) if callable(path) else path
             if raw is not None:
                 h = {"X-Tool-Token": srv.token, "Content-Type": "application/json", **(headers or {})}
-                req = urllib.request.Request(srv.base + path, data=raw, method="POST", headers=h)
+                req = urllib.request.Request(srv.base + path_of, data=raw, method="POST", headers=h)
                 try:
                     with _LOCAL.open(req, timeout=20) as res:
                         st, b = res.status, res.read()
@@ -530,9 +552,11 @@ class _TwinBase(unittest.TestCase):
                     st, b = e.code, e.read()
                 out.append((st, self._norm(srv, json.loads(b.decode("utf-8")))))
             else:
-                st, _, got = srv.get(path, method=method, body=b if method == "POST" else None, headers=headers)
+                st, _, got = srv.get(path_of, method=method, body=b if method == "POST" else None, headers=headers)
                 out.append((st, self._norm(srv, got)))
-        self.assertEqual(out[0], out[1], f"{path} {body if raw is None else raw!r}")
+        if out[0] != out[1]:
+            self.fail(f"{path if not callable(path) else '(版ごとの場所)'} {body if raw is None else raw!r}\n"
+                      + "\n".join(_diff_lines(out[0], out[1])[:40]))
         return out[0]
 
     def same_db(self):
@@ -714,7 +738,7 @@ class RustParityR3aTest(_TwinBase):
         for srv in (self.py, self.rs):
             st, _, b = srv.request(path, token=False)
             html = RustParityR0Test._mask(b.decode("utf-8"), srv.token)
-            got.append((st, html.replace(str(srv.dir.parent), "<side>")))
+            got.append((st, html.replace(str(srv.dir), "<dir>").replace(str(srv.dir.parent), "<side>")))
         if got[0] != got[1]:
             import difflib
             self.fail(f"{path} の HTML が違います:\n" + "\n".join(list(difflib.unified_diff(
@@ -858,6 +882,186 @@ class RustParityR3aViewOnlyTest(_TwinBase):
         self._html = RustParityR3aTest._html.__get__(self)
         self._html("/login")
         self.same_db()
+
+
+def _q(text: str) -> str:
+    return urllib.parse.quote(text, safe="")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR3bTest(_TwinBase):
+    """設定画面・接続先・フォルダの参照・配布設定。"""
+
+    def get_both(self, path):
+        return self.both(path, None, method="GET")
+
+    def test_1_state_page_and_lists(self):
+        for kind in ("python", "rust"):
+            ref = self.dbs[kind].parent / "参照用"
+            (ref / "下のフォルダ").mkdir(parents=True)
+            for name in ("a.sqlite3", "B.DB", "c.xlsx", "d.accdb", "e.txt", "f.mdb"):
+                (ref / name).write_bytes(b"x")
+        self.get_both("/api/settings/state")
+        RustParityR3aTest._html(self, "/settings")
+        self.get_both("/api/settings/db-files")
+        self.get_both(lambda srv: "/api/settings/db-files?path=" + _q(str(srv.dir.parent)))
+        self.get_both("/api/settings/db-files?path=" + _q("無いフォルダ"))
+        self.get_both("/api/settings/db-choices")
+        self.get_both("/api/settings/dbs")
+        self.get_both("/api/fs/list")
+        self.get_both(lambda srv: "/api/fs/list?path=" + _q(str(srv.dir.parent / "参照用")))
+        self.get_both(lambda srv: "/api/fs/list?access=1&path=" + _q(str(srv.dir.parent / "参照用" / "a.sqlite3")))
+        self.get_both(lambda srv: "/api/fs/list?path=" + _q(str(srv.dir / "local")))
+        self.get_both(lambda srv: "/api/settings/db-files?path=" + _q(str(srv.dir.parent / "参照用")))
+        self.get_both("/api/fs/list?path=" + _q("無い/ところ"))
+        self.get_both("/api/fs/list?path=config")
+        self.get_both("/api/dist/state")
+
+    def test_2_save_and_connections(self):
+        import shutil
+        for kind in ("python", "rust"):
+            side = self.dbs[kind].parent
+            shutil.copy(self.dbs[kind], side / "二つめ.sqlite3")
+            (side / "壊れ.sqlite3").write_bytes(b"not a database")
+            (side / "空.db").write_bytes(b"")
+            (side / "古い.accdb").write_bytes(b"x")
+            (side / "メモ.txt").write_text("x", encoding="utf-8")
+        steps = [
+            ("/api/settings/save", {"export_format": "pdf"}),
+            ("/api/settings/save", {"export_encoding": "sjis"}),
+            ("/api/settings/save", {"log_keep_days": "abc"}), ("/api/settings/save", {"log_keep_days": 4000}),
+            ("/api/settings/save", {"relogin_minutes": "x"}),
+            ("/api/settings/save", {"export_format": "tsv", "export_encoding": "utf-8-sig", "access_log": 0,
+                                    "log_keep_days": " 30 ", "relogin_minutes": "-5", "export_dir": " 出力先 ",
+                                    "ref_dir": "参照", "accdb_source": None}),
+            ("/api/settings/save", {"db_path": "無い.sqlite3"}),
+            ("/api/settings/save", lambda srv: {"db_path": str(srv.dir.parent)}),
+            ("/api/settings/save", lambda srv: {"db_path": str(srv.dir.parent / "古い.accdb")}),
+            ("/api/settings/save", lambda srv: {"db_path": str(srv.dir.parent / "メモ.txt")}),
+            ("/api/settings/save", lambda srv: {"db_path": str(srv.dir.parent / "壊れ.sqlite3")}),
+            ("/api/settings/save", lambda srv: {"db_path": str(srv.dir.parent / "空.db")}),
+            ("/api/settings/open-db", lambda srv: {"path": f' "{srv.dir.parent / "二つめ.sqlite3"}" '}),
+            ("/api/settings/db-choices", None),
+            ("/api/settings/db-files", None),
+            ("/api/settings/dbs", None),
+            ("/api/settings/db-clear", {}), ("/api/settings/db-clear", {}),
+            ("/api/settings/state", None),
+            ("/api/settings/open-db", lambda srv: {"path": str(self.dbs[srv.kind])}),
+            ("/api/settings/db-forget", {"path": "無い"}),
+            ("/api/settings/dbs/save", {"row": {"パス": ""}}),
+            ("/api/settings/dbs/save", {"row": {"名前": "a/b", "パス": "C:\\どこか"}}),
+            ("/api/settings/dbs/save", {"row": {"パス": "C:\\どこか"}}),
+            ("/api/settings/dbs/save", {"row": {"名前": "三つめ", "パス": "\\\\srv\\共有", "備考": " メモ ", "参照フォルダ": "参照\x01"}}),
+            ("/api/settings/dbs/save", {"row": {"名前": "三つめ", "パス": "\\\\srv\\共有", "備考": " メモ ", "参照フォルダ": "\"参照\""}}),
+            ("/api/settings/dbs/save", {"row": {"パス": "\\\\srv\\共有\\三つめ.sqlite3"}}),
+            ("/api/settings/dbs", None),
+            ("/api/settings/dbs/save", {"row": {"管理番号": 99, "パス": "C:\\x.db"}}),
+            ("/api/settings/dbs/save", {"row": {"管理番号": "3", "パス": "C:\\x.db"}, "seen": {"パス": "ちがう"}}),
+            ("/api/settings/dbs/save", lambda srv: {"row": {"管理番号": 1, "名前": "本体", "パス": str(srv.dir.parent)},
+                                                    "seen": {"パス": str(self.dbs[srv.kind])}}),
+            ("/api/settings/dbs", None),
+            ("/api/settings/state", None),
+            ("/api/settings/dbs/delete", {"no": "x"}), ("/api/settings/dbs/delete", {"no": -1}),
+            ("/api/settings/dbs/delete", {"no": 99}),
+            ("/api/settings/dbs/delete", {"no": 3, "seen": {"名前": "ちがう"}}),
+            ("/api/settings/dbs/delete", {"no": "3"}),
+            ("/api/settings/db-forget", lambda srv: {"path": str(srv.dir.parent / "二つめ.sqlite3")}),
+            ("/api/settings/db-choices", None),
+            ("/api/settings/dbs", None),
+            ("/api/settings/state", None),
+        ]
+        for path, body in steps:
+            if body is None:
+                self.get_both(path)
+            else:
+                self.both(path, body)
+        RustParityR3aTest._html(self, "/settings")
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreater(len(a), 40)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def test_3_distribution(self):
+        steps = [
+            ("/api/dist/export", {"items": "x"}), ("/api/dist/export", {"items": [1]}),
+            ("/api/dist/export", {"items": ["db_path"]}),
+            ("/api/dist/export", {"items": ["db_path"], "password": "ちがう"}),
+            ("/api/dist/reapply", {"password": "nisk"}),
+            ("/api/dist/export", {"items": ["知らない"], "password": "nisk"}),
+            ("/api/dist/export", {"items": []}),
+            ("/api/dist/export", {"items": ["accdb_target"]}),
+            ("/api/dist/export", {"items": ["db_path", "settings_file", "access_log", "export_dir", "admin_password",
+                                            "accdb_target"], "contents": True}),
+            ("/api/dist/state", None),
+            ("/api/settings/save", {"export_dir": "この PC で変えた"}),
+            ("/api/dist/reapply", {}),
+            ("/api/dist/state", None),
+            ("/api/settings/state", None),
+            ("/api/dist/export", {"items": ["db_path"]}),
+            ("/api/dist/state", None),
+            ("/api/dist/remove", {}),
+            ("/api/dist/state", None),
+            ("/api/dist/reapply", {}),
+        ]
+        files = []
+        for path, body in steps:
+            if body is None:
+                self.get_both(path)
+            else:
+                self.both(path, body)
+            if path == "/api/dist/state" and not files:
+                for srv in (self.py, self.rs):
+                    d = srv.dir / "dist"
+                    got = {}
+                    for f in sorted(d.iterdir()):
+                        text = f.read_bytes().decode("utf-8")
+                        text = text.replace(json.dumps(str(srv.dir))[1:-1], "<dir>").replace(json.dumps(str(srv.dir.parent))[1:-1], "<side>")
+                        text = re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", text)
+                        text = re.sub(r'"pbkdf2\$[^"]+"', '"<pw>"', text)
+                        got[f.name] = text
+                    files.append(got)
+                self.assertEqual(files[0], files[1])
+                self.assertEqual(sorted(files[0]), ["はじめに読む.txt", "設定.json", "設定ファイル.json"])
+                self.assertIn('"接続先": [', files[0]["設定ファイル.json"])
+        a, b = self.records(self.py), self.records(self.rs)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+        self.assertGreater(len(a), 20)
+        self.assertNotIn("nisk", json.dumps(b, ensure_ascii=False))
+        # この PC の設定(配布の記録)も同じ形
+        cfgs = []
+        for kind in ("python", "rust"):
+            c = json.loads((self.dbs[kind].parent / "user_config.json").read_text(encoding="utf-8"))
+            ap = c.get("distribution_applied", {})
+            cfgs.append((sorted(c), sorted(ap), ap.get("fingerprint") is not None))
+        self.assertEqual(cfgs[0], cfgs[1])
+
+    def test_4_log_dir(self):
+        self.both("/api/settings/save", {"log_dir": "/proc/書けない"})
+        self.both("/api/settings/save", lambda srv: {"log_dir": str(srv.dir / "logs_b")})
+        self.get_both("/api/settings/state")
+        self.both("/api/settings/save", {"log_dir": ""})
+        self.get_both("/api/settings/state")
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR3bViewOnlyTest(_TwinBase):
+    RIGHTS = [("だれか", "", "編集可", 1, "")]
+
+    def test_view_only(self):
+        for path, body in (("/api/settings/db-choices", None), ("/api/settings/dbs", None),
+                           ("/api/settings/dbs/save", {"row": {"パス": "C:\\x.db"}}),
+                           ("/api/settings/dbs/delete", {"no": 1}),
+                           ("/api/settings/db-forget", {"path": "x"}),
+                           ("/api/settings/open-db", lambda srv: {"path": str(srv.dir.parent / "なし.sqlite3")}),
+                           ("/api/settings/state", None)):
+            if body is None:
+                self.both(path, None, method="GET")
+            else:
+                self.both(path, body)
+        RustParityR3aTest._html(self, "/settings")
 
 if __name__ == "__main__":
     unittest.main()

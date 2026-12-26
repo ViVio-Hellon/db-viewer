@@ -5,6 +5,11 @@
 //!   4. `/api/shutdown` か Ctrl+C で終わる。終わるときに自分のロックを消す
 
 mod access;
+mod db_files;
+mod distribution;
+mod fs_browse;
+mod settings_page;
+mod why_sheet;
 mod admin;
 mod app_config;
 mod auth;
@@ -91,6 +96,12 @@ async fn run(open: bool) -> i32 {
     let conf = app_config::AppConfig::load();
     conf.ensure_local_dirs();
     logging::init(conf.local_dir("logs"));
+    // いまいるフォルダをアプリの外(ローカル領域の work)へ移す(Python `leave_app_folder`。Windows は
+    // どれかのプロセスがいるフォルダを消せないので、起こした子が残っていても版を入れ替えられるように)
+    let work = conf.local_dir("work");
+    if let Err(e) = std::fs::create_dir_all(&work).and_then(|_| std::env::set_current_dir(&work)) {
+        logging::warn("launcher", &format!("いまいるフォルダをアプリの外へ移せませんでした(続けます): {}", admin::io_text(&e)));
+    }
     logging::info("launcher", &"=".repeat(60));
     logging::info("launcher", &format!("起動: mode=main pid={}", std::process::id()));
     logging::info("launcher", &format!("実行ファイル: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
@@ -152,8 +163,13 @@ async fn run(open: bool) -> i32 {
     logging::info("server", &format!("待ち受け開始: {url} (mode=main)"));
     guard.write_lock(port, &token);
 
-    // 重い初期化(Python `_initialize`)。配布設定の読み込みは R3、残った Excel・Word の片付けは R4 で移す
+    // 重い初期化(Python `_initialize`)。残った Excel・Word の片付けは R4 で移す
     {
+        // 配布設定があれば、接続先を見るより先に読む(設定ファイル・開く DB の場所が入っている)
+        let loaded = distribution::apply_on_start(&state);
+        if !loaded.applied.is_empty() {
+            logging::info("launcher", &format!("配布設定を読み込みました: {}", loaded.applied.join(", ")));
+        }
         let sh = shared::Shared::new(&state.settings, &state.conf);
         let path = sh.db_path();
         let meta = if sh.is_set() && db::file_ok(&path) { std::fs::metadata(&path).ok() } else { None };

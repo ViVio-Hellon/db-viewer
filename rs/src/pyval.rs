@@ -155,6 +155,11 @@ pub fn text_or_empty(v: &Value) -> String {
     if v.is_null() { String::new() } else { str_of(v) }
 }
 
+/// Python `str(v or "")`。
+pub fn str_or_empty(v: &Value) -> String {
+    if crate::list::truthy(Some(v)) { str_of(v) } else { String::new() }
+}
+
 /// Python `str.isspace()` の 1 文字(Rust の空白に、0x1C〜0x1F を足したもの)。
 pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)

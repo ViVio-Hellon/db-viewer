@@ -204,14 +204,7 @@ impl<'a> SettingsFile<'a> {
         }
         let conn = Connection::open(&p)?;
         conn.busy_timeout(TIMEOUT)?;
-        for sql in DDL {
-            conn.execute(sql, [])?;
-        }
-        let has_ref: bool = conn.prepare(&format!("PRAGMA table_info(\"{T_DBS}\")"))?.query_map([], |r| r.get::<_, String>(1))?.flatten().any(|c| c == C_REF);
-        if !has_ref {
-            conn.execute(&format!("ALTER TABLE \"{T_DBS}\" ADD COLUMN \"{C_REF}\" TEXT"), [])?;
-            crate::logging::info("settings_file", &format!("接続先の表に「{C_REF}」の列を足しました"));
-        }
+        create_tables(&conn)?;
         if fresh {
             self.seed_dbs(&conn)?;
             self.seed_rights(&conn);
@@ -332,6 +325,270 @@ impl<'a> SettingsFile<'a> {
     }
 }
 
+pub const DB_COLUMNS: [&str; 5] = ["管理番号", "名前", "パス", "備考", C_REF];
+pub const EASY_COLUMNS: [&str; 5] = ["DB", "表", "設定", "更新者", "更新日時"];
+pub const RIGHTS_COLUMNS: [&str; 6] = ["管理番号", "ログインID", "PC名", "権限", "有効", "備考"];
+pub const DB_SUFFIXES: [&str; 5] = [".sqlite3", ".sqlite", ".db", ".accdb", ".mdb"];
+pub const MSG_DB_CHANGED: &str = "ほかの PC がこの行を直しました。読み直してからもう一度してください。";
+
+/// 3 つの表と、その列(配布設定もこの決まりを使う)。
+pub fn tables() -> [(&'static str, &'static [&'static str]); 3] {
+    [(T_DBS, &DB_COLUMNS), (T_EASY, &EASY_COLUMNS), (T_RIGHTS, &RIGHTS_COLUMNS)]
+}
+
+/// 3 つの表をそろえる(Python `create_tables`)。
+pub fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
+    for sql in DDL {
+        conn.execute(sql, [])?;
+    }
+    let has_ref: bool = conn.prepare(&format!("PRAGMA table_info(\"{T_DBS}\")"))?.query_map([], |r| r.get::<_, String>(1))?.flatten().any(|c| c == C_REF);
+    if !has_ref {
+        conn.execute(&format!("ALTER TABLE \"{T_DBS}\" ADD COLUMN \"{C_REF}\" TEXT"), [])?;
+        crate::logging::info("settings_file", &format!("接続先の表に「{C_REF}」の列を足しました"));
+    }
+    Ok(())
+}
+
+/// このプロセスで表をそろえたことを忘れる(ファイルを作り直したとき)。
+pub fn forget_ready(p: &Path) {
+    if let Some(s) = READY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        s.remove(&p.display().to_string());
+    }
+}
+
+fn split_path(full: &str) -> (String, String) {
+    match full.rfind(['\\', '/']) {
+        Some(i) => (full[..i].to_string(), full[i + 1..].to_string()),
+        None => (String::new(), full.to_string()),
+    }
+}
+
+fn lower_ends_with_db(name: &str) -> bool {
+    let l = name.to_lowercase();
+    DB_SUFFIXES.iter().any(|s| l.ends_with(s))
+}
+
+/// DB ファイルまで入っているか(拡張子で見る)。
+pub fn is_file_path(text: &str) -> bool {
+    lower_ends_with_db(&split_path(text.trim_end_matches(['\\', '/'])).1)
+}
+
+pub fn file_name_for(name: &str) -> String {
+    let name = crate::pyval::strip(name);
+    if lower_ends_with_db(name) { name.to_string() } else { format!("{name}.sqlite3") }
+}
+
+pub fn join_path(folder: &str, name: &str) -> String {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    let sep = if folder.contains('/') && !folder.contains('\\') { "/" } else { "\\" };
+    format!("{folder}{sep}{}", file_name_for(name))
+}
+
+/// 画面の「パス」欄に出すもの: ファイル名が名前と同じならフォルダだけ。
+pub fn folder_of(name: &Value, full: &Value) -> String {
+    let full = crate::pyval::str_or_empty(full);
+    let (folder, file) = split_path(&full);
+    let name = crate::pyval::str_or_empty(name);
+    if !folder.is_empty() && !name.is_empty() && crate::vba::casefold(&file_name_for(&name)) == crate::vba::casefold(&file) {
+        return folder;
+    }
+    full
+}
+
+fn bad_chars(v: &str) -> bool {
+    v.chars().any(|c| (c as u32) < 32)
+}
+
+/// 画面の行 → 設定ファイルに書く値(Python `_db_clean`)。
+fn db_clean(row: &serde_json::Map<String, Value>) -> Result<[String; 4], String> {
+    let get = |k: &str| crate::pyval::str_or_empty(row.get(k).unwrap_or(&Value::Null));
+    let mut name = crate::pyval::strip(&get("名前")).to_string();
+    let mut text = crate::pyval::strip(&get("パス")).trim_matches('"').to_string();
+    let note = crate::pyval::strip(&get("備考")).to_string();
+    let r = get(C_REF);
+    let refd = crate::pyval::strip(&r).trim_matches('"').to_string();
+    if text.is_empty() {
+        return Err("パスを入れてください(DB ファイルのあるフォルダ)。".into());
+    }
+    for (label, v, limit) in [("名前", &name, 200), ("パス", &text, 1000), ("備考", &note, 500), (C_REF, &refd, 1000)] {
+        if v.chars().count() > limit || bad_chars(v) {
+            return Err(format!("「{label}」が長すぎるか、使えない文字があります。"));
+        }
+    }
+    if !is_file_path(&text) {
+        if name.is_empty() {
+            return Err("パスがフォルダだけのときは、「名前」に DB のファイル名を入れてください(例: 伝送用ファイル.sqlite3)。".into());
+        }
+        if name.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
+            return Err("「名前」にはファイル名だけを入れてください(\\ / : * ? \" < > | は使えません)。".into());
+        }
+        name = file_name_for(&name);
+        text = join_path(&text, &name);
+    }
+    if name.is_empty() {
+        name = split_path(&text).1;
+    }
+    Ok([name, text, note, refd])
+}
+
+fn same_seen(now: &serde_json::Map<String, Value>, seen: Option<&serde_json::Map<String, Value>>) -> bool {
+    let Some(seen) = seen else { return true };
+    let norm = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => crate::pyval::str_of(v),
+    };
+    DB_COLUMNS.iter().filter(|k| seen.contains_key(**k)).all(|k| norm(now.get(*k)) == norm(seen.get(*k)))
+}
+
+fn row_by_no(c: &Connection, no: i64) -> rusqlite::Result<Option<serde_json::Map<String, Value>>> {
+    let rows = read_rows_where(c, T_DBS, "\"管理番号\" = ?", &[&no])?;
+    Ok(rows.into_iter().next())
+}
+
+fn read_rows_where(c: &Connection, table: &str, cond: &str, args: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<Vec<serde_json::Map<String, Value>>> {
+    let mut st = c.prepare(&format!("SELECT * FROM \"{table}\" WHERE {cond}"))?;
+    let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+    let rows = st.query_map(args, |r| row_map(r, &cols))?;
+    rows.collect()
+}
+
+impl<'a> SettingsFile<'a> {
+    pub fn find_db(&self, text: &str) -> rusqlite::Result<Option<serde_json::Map<String, Value>>> {
+        let root = crate::app_config::app_root();
+        Ok(self.dbs()?.into_iter().find(|d| same_file(&d.get("パス").map(value_text).unwrap_or_default(), text, &root)))
+    }
+
+    /// 接続先に足す(もうあればそれを返す)。
+    pub fn add_db(&self, text: &str) -> rusqlite::Result<()> {
+        let text = text.trim();
+        if self.find_db(text)?.is_some() {
+            return Ok(());
+        }
+        let name = file_name_of(text);
+        let c = self.connect()?;
+        c.execute(&format!("INSERT INTO \"{T_DBS}\" (\"名前\", \"パス\", \"備考\") VALUES (?, ?, ?)"), (&name, text, ""))?;
+        crate::logging::info("settings_file", &format!("接続先を足しました: {text}"));
+        Ok(())
+    }
+
+    /// 接続先から外す(ファイルは消さない)。
+    pub fn remove_db(&self, text: &str) -> rusqlite::Result<bool> {
+        let Some(have) = self.find_db(text)? else { return Ok(false) };
+        let c = self.connect()?;
+        c.execute(&format!("DELETE FROM \"{T_DBS}\" WHERE \"管理番号\" = ?"), [have.get("管理番号").and_then(Value::as_i64).unwrap_or(0)])?;
+        crate::logging::info("settings_file", &format!("接続先から外しました: {text}"));
+        Ok(true)
+    }
+
+    /// その DB の接続先に書いた「参照フォルダ」と管理番号。
+    pub fn ref_dir_of(&self, db_text: &str) -> rusqlite::Result<(String, Option<i64>)> {
+        if db_text.trim().is_empty() {
+            return Ok((String::new(), None));
+        }
+        let Some(row) = self.find_db(db_text)? else { return Ok((String::new(), None)) };
+        let r = crate::pyval::str_or_empty(row.get(C_REF).unwrap_or(&Value::Null));
+        Ok((crate::pyval::strip(&r).to_string(), row.get("管理番号").and_then(Value::as_i64)))
+    }
+
+    /// 接続先の表の全部の行(パスが空の行も)。「フォルダ」を足す。
+    pub fn db_rows(&self) -> rusqlite::Result<Vec<serde_json::Map<String, Value>>> {
+        let c = self.connect()?;
+        let mut st = c.prepare(&format!("SELECT \"管理番号\", \"名前\", \"パス\", \"備考\", \"{C_REF}\" FROM \"{T_DBS}\" ORDER BY \"管理番号\""))?;
+        let cols: Vec<String> = DB_COLUMNS.iter().map(|s| s.to_string()).collect();
+        let rows: Vec<_> = st.query_map([], |r| row_map(r, &cols))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|mut r| {
+                let f = folder_of(r.get("名前").unwrap_or(&Value::Null), r.get("パス").unwrap_or(&Value::Null));
+                r.insert("フォルダ".into(), Value::String(f));
+                r
+            })
+            .collect())
+    }
+
+    /// 管理番号が無ければ足す、あれば直す → (できたか, 知らせ, 管理番号)。
+    pub fn save_db_row(&self, row: &serde_json::Map<String, Value>, seen: Option<&serde_json::Map<String, Value>>) -> rusqlite::Result<(bool, String, i64)> {
+        let values = match db_clean(row) {
+            Ok(v) => v,
+            Err(m) => return Ok((false, m, 0)),
+        };
+        let raw = crate::pyval::str_or_empty(row.get("管理番号").unwrap_or(&Value::Null));
+        let raw_s = crate::pyval::strip(&raw);
+        let mut no: i64 = if !raw_s.is_empty() && raw_s.chars().all(|c| c.is_ascii_digit()) { raw_s.parse().unwrap_or(0) } else { 0 };
+        let root = crate::app_config::app_root();
+        let c = self.connect()?;
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        let r = (|| -> rusqlite::Result<(bool, String, i64)> {
+            for other in read_rows(&c, T_DBS)? {
+                let on = other.get("管理番号").and_then(Value::as_i64).unwrap_or(0);
+                let op = other.get("パス").map(value_text).unwrap_or_default();
+                if on != no && !op.trim().is_empty() && same_file(&op, &values[1], &root) {
+                    return Ok((false, format!("同じファイルはもう {on} 番にあります。"), 0));
+                }
+            }
+            let msg;
+            if no != 0 {
+                let Some(now) = row_by_no(&c, no)? else { return Ok((false, "その行はもうありません(ほかの PC が消しました)。".into(), no)) };
+                if !same_seen(&now, seen) {
+                    return Ok((false, MSG_DB_CHANGED.into(), no));
+                }
+                c.execute(&format!("UPDATE \"{T_DBS}\" SET \"名前\" = ?, \"パス\" = ?, \"備考\" = ?, \"{C_REF}\" = ? WHERE \"管理番号\" = ?"),
+                    (&values[0], &values[1], &values[2], &values[3], no))?;
+                msg = format!("{no} 番を直しました。");
+            } else {
+                c.execute(&format!("INSERT INTO \"{T_DBS}\" (\"名前\", \"パス\", \"備考\", \"{C_REF}\") VALUES (?, ?, ?, ?)"),
+                    (&values[0], &values[1], &values[2], &values[3]))?;
+                no = c.last_insert_rowid();
+                msg = format!("{no} 番に足しました。");
+            }
+            Ok((true, msg, no))
+        })();
+        match r {
+            Ok((true, msg, no)) => {
+                c.execute_batch("COMMIT")?;
+                crate::logging::info("settings_file", &format!("接続先の表: {msg} {}", values[1]));
+                Ok((true, msg, no))
+            }
+            Ok((false, msg, n)) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Ok((false, msg, n))
+            }
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// 1 行消す(ファイルは消さない)→ (できたか, 知らせ, 消した行)。
+    pub fn delete_db_row(&self, no: i64, seen: Option<&serde_json::Map<String, Value>>) -> rusqlite::Result<(bool, String, Option<serde_json::Map<String, Value>>)> {
+        let c = self.connect()?;
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        let now = match row_by_no(&c, no) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        };
+        let Some(now) = now else {
+            let _ = c.execute_batch("ROLLBACK");
+            return Ok((false, "その行はもうありません(ほかの PC が消しました)。".into(), None));
+        };
+        if !same_seen(&now, seen) {
+            let _ = c.execute_batch("ROLLBACK");
+            return Ok((false, MSG_DB_CHANGED.into(), None));
+        }
+        if let Err(e) = c.execute(&format!("DELETE FROM \"{T_DBS}\" WHERE \"管理番号\" = ?"), [no]) {
+            let _ = c.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        c.execute_batch("COMMIT")?;
+        crate::logging::info("settings_file", &format!("接続先の表: {no} 番を消しました: {}", now.get("パス").map(value_text).unwrap_or_default()));
+        Ok((true, format!("{no} 番を消しました(ファイルは消していません)。"), Some(now)))
+    }
+}
+
 pub fn value_text(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -340,7 +597,7 @@ pub fn value_text(v: &Value) -> String {
     }
 }
 
-fn json_to_sql(v: &Value) -> rusqlite::types::Value {
+pub fn json_to_sql(v: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as S;
     match v {
         Value::Null => S::Null,
@@ -355,22 +612,24 @@ fn json_to_sql(v: &Value) -> rusqlite::types::Value {
 pub fn read_rows(c: &Connection, table: &str) -> rusqlite::Result<Vec<serde_json::Map<String, Value>>> {
     let mut st = c.prepare(&format!("SELECT * FROM \"{table}\""))?;
     let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
-    let rows = st.query_map([], |r| {
-        let mut m = serde_json::Map::new();
-        for (i, name) in cols.iter().enumerate() {
-            use rusqlite::types::ValueRef as V;
-            let v = match r.get_ref(i)? {
-                V::Null => Value::Null,
-                V::Integer(x) => Value::from(x),
-                V::Real(x) => serde_json::Number::from_f64(x).map(Value::Number).unwrap_or(Value::Null),
-                V::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
-                V::Blob(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
-            };
-            m.insert(name.clone(), v);
-        }
-        Ok(m)
-    })?;
+    let rows = st.query_map([], |r| row_map(r, &cols))?;
     rows.collect()
+}
+
+fn row_map(r: &rusqlite::Row<'_>, cols: &[String]) -> rusqlite::Result<serde_json::Map<String, Value>> {
+    let mut m = serde_json::Map::new();
+    for (i, name) in cols.iter().enumerate() {
+        use rusqlite::types::ValueRef as V;
+        let v = match r.get_ref(i)? {
+            V::Null => Value::Null,
+            V::Integer(x) => Value::from(x),
+            V::Real(x) => serde_json::Number::from_f64(x).map(Value::Number).unwrap_or(Value::Null),
+            V::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
+            V::Blob(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
+        };
+        m.insert(name.clone(), v);
+    }
+    Ok(m)
 }
 
 #[cfg(test)]

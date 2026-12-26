@@ -81,7 +81,21 @@ pub fn file_for_today() -> PathBuf {
 // ------------------------------------------------------------------
 pub fn py_json(v: &Value) -> String {
     let mut s = String::new();
-    write_json(&mut s, v);
+    write_json(&mut s, v, None, false, 0);
+    s
+}
+
+/// Python `json.dumps(v, ensure_ascii=False, indent=n)`。
+pub fn py_json_indent(v: &Value, indent: usize) -> String {
+    let mut s = String::new();
+    write_json(&mut s, v, Some(indent), false, 0);
+    s
+}
+
+/// Python `json.dumps(v, sort_keys=True, ensure_ascii=False)`。
+pub fn py_json_sorted(v: &Value) -> String {
+    let mut s = String::new();
+    write_json(&mut s, v, None, true, 0);
     s
 }
 
@@ -103,7 +117,14 @@ fn write_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn write_json(out: &mut String, v: &Value) {
+fn write_json(out: &mut String, v: &Value, indent: Option<usize>, sort: bool, level: usize) {
+    let newline = |out: &mut String, lv: usize| {
+        if let Some(n) = indent {
+            out.push('\n');
+            out.push_str(&" ".repeat(n * lv));
+        }
+    };
+    let sep = if indent.is_some() { "," } else { ", " };
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -124,25 +145,41 @@ fn write_json(out: &mut String, v: &Value) {
         }
         Value::String(s) => write_str(out, s),
         Value::Array(a) => {
+            if a.is_empty() {
+                out.push_str("[]");
+                return;
+            }
             out.push('[');
             for (i, x) in a.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(sep);
                 }
-                write_json(out, x);
+                newline(out, level + 1);
+                write_json(out, x, indent, sort, level + 1);
             }
+            newline(out, level);
             out.push(']');
         }
         Value::Object(m) => {
+            if m.is_empty() {
+                out.push_str("{}");
+                return;
+            }
             out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
+            let mut items: Vec<(&String, &Value)> = m.iter().collect();
+            if sort {
+                items.sort_by(|a, b| a.0.cmp(b.0));
+            }
+            for (i, (k, x)) in items.into_iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(sep);
                 }
+                newline(out, level + 1);
                 write_str(out, k);
                 out.push_str(": ");
-                write_json(out, x);
+                write_json(out, x, indent, sort, level + 1);
             }
+            newline(out, level);
             out.push('}');
         }
     }
@@ -367,6 +404,78 @@ fn ours(line: &str) -> bool {
 fn all_ours(path: &std::path::Path) -> bool {
     let Ok(text) = std::fs::read(path) else { return false };
     String::from_utf8_lossy(&text).lines().map(str::trim).filter(|l| !l.is_empty()).all(ours)
+}
+
+// ------------------------------------------------------------------
+// 読む(設定「ログ」の画面・見出しのエラーの数)
+// ------------------------------------------------------------------
+pub fn read_dirs_pub() -> Vec<PathBuf> {
+    read_dirs()
+}
+
+/// 直近 `days` 日の記録ファイル(この PC 以外のものも)。名前の順。
+pub fn files(days: i64) -> Vec<PathBuf> {
+    let since = (chrono::Local::now().date_naive() - chrono::Duration::days(days.max(1) - 1)).format("%Y%m%d").to_string();
+    let pat = Regex::new(&format!(r"^(?:{}|{})(?P<pc>.+)_(?P<day>\d{{8}}){}$", regex::escape(PREFIX), regex::escape(LEGACY_PREFIX), regex::escape(SUFFIX))).unwrap();
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for d in read_dirs() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(m) = pat.captures(&name) {
+                if &m["day"] >= since.as_str() {
+                    let p = e.path();
+                    let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()).display().to_string();
+                    if !out.iter().any(|(k, _)| *k == key) {
+                        out.push((key, p));
+                    }
+                }
+            }
+        }
+    }
+    let mut paths: Vec<PathBuf> = out.into_iter().map(|(_, p)| p).collect();
+    paths.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    paths
+}
+
+fn lines_of(paths: &[PathBuf]) -> Vec<Map<String, Value>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let Ok(bytes) = std::fs::read(p) else { continue };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) {
+                let mine = m.contains_key("ev") && match m.get("app") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v == &json!(logging::TOOL_LOG_NAME),
+                };
+                if mine {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    let t = |m: &Map<String, Value>| match m.get("t") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => crate::pyval::str_of(v),
+        None => String::new(),
+    };
+    out.sort_by_key(|m| t(m));
+    out
+}
+
+/// 新しい順(Python `read(days, only_problems=…, limit=…)`。言葉での絞り込みは R8)。
+pub fn read(days: i64, only_problems: bool, limit: usize) -> Vec<Map<String, Value>> {
+    let mut recs = lines_of(&files(days));
+    if only_problems {
+        recs.retain(|r| matches!(r.get("lv").and_then(Value::as_str), Some("WARN") | Some("ERROR")));
+    }
+    recs.reverse();
+    recs.truncate(limit.max(1));
+    recs
 }
 
 pub fn cleanup(keep_days: i64) -> usize {

@@ -110,7 +110,7 @@ pub fn peek() -> bool {
     key().until.map_or(false, |t| Instant::now() < t)
 }
 
-fn unlock(st: &AppState, password: &str) -> (bool, String, &'static str) {
+pub fn unlock(st: &AppState, password: &str) -> (bool, String, &'static str) {
     {
         let g = key();
         if let Some(w) = g.wait_until {

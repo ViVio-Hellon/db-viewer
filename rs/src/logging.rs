@@ -80,13 +80,48 @@ pub fn default_dir() -> PathBuf {
 }
 
 pub fn probe_writable(folder: &Path) -> String {
-    let r = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(folder)?;
+    let r = (|| -> Result<(), (std::io::Error, PathBuf)> {
+        make_dirs(folder)?;
         let probe = folder.join(format!(".dbviewer_probe_{}", std::process::id()));
-        std::fs::write(&probe, "x")?;
-        std::fs::remove_file(&probe)
+        std::fs::write(&probe, "x").map_err(|e| (e, probe.clone()))?;
+        std::fs::remove_file(&probe).map_err(|e| (e, probe.clone()))
     })();
-    r.err().map(|e| e.to_string()).unwrap_or_default()
+    match r {
+        Ok(()) => String::new(),
+        Err((e, p)) => os_error_text(&e, &p),
+    }
+}
+
+/// Python `Path.mkdir(parents=True, exist_ok=True)`(だめだったフォルダも返す)。
+fn make_dirs(p: &Path) -> Result<(), (std::io::Error, PathBuf)> {
+    match std::fs::create_dir(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match p.parent() {
+                Some(parent) if parent != p && !parent.as_os_str().is_empty() => make_dirs(parent)?,
+                _ => return Err((e, p.to_path_buf())),
+            }
+            match std::fs::create_dir(p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+                Err(e) => Err((e, p.to_path_buf())),
+            }
+        }
+        Err(e) => Err((e, p.to_path_buf())),
+    }
+}
+
+/// Python の `str(OSError)`(`[Errno n] 文: 'ファイル'`。Windows は `[WinError n]`)。
+pub fn os_error_text(e: &std::io::Error, path: &Path) -> String {
+    let text = e.to_string();
+    let msg = text.split(" (os error").next().unwrap_or(&text).to_string();
+    let name = crate::pyval::repr(&serde_json::Value::String(path.display().to_string()));
+    match e.raw_os_error() {
+        Some(n) if cfg!(windows) => format!("[WinError {n}] {msg}: {name}"),
+        Some(n) => format!("[Errno {n}] {msg}: {name}"),
+        None => text,
+    }
 }
 
 /// 置き場所を変える。書けなければ変えずに理由を返す。

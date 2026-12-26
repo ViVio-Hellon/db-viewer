@@ -95,7 +95,55 @@ fn templates(version: String) -> Environment<'static> {
         }
         Ok(format!("/static/{filename}?v={version}"))
     });
+    // Flask の tojson と同じ(鍵の順・ASCII だけ・< > & ' は \u で逃がす)
+    env.add_filter("tojson", |v: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+        let j: serde_json::Value = serde_json::to_value(&v).map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string()))?;
+        Ok(minijinja::Value::from_safe_string(flask_tojson(&j)))
+    });
+    // Python の dict.get と、設定画面の section.label()
+    env.set_unknown_method_callback(|_state, value, method, args| {
+        use minijinja::value::ValueKind;
+        if value.kind() == ValueKind::Map {
+            match (method, args) {
+                ("get", [key]) => return Ok(value.get_item(key).ok().filter(|v| !v.is_undefined()).unwrap_or(minijinja::Value::from(()))),
+                ("get", [key, default]) => return Ok(value.get_item(key).ok().filter(|v| !v.is_undefined()).unwrap_or(default.clone())),
+                ("label", []) => return value.get_attr("label"),
+                ("items", []) => {
+                    let mut out = Vec::new();
+                    for k in value.try_iter()? {
+                        let v = value.get_item(&k)?;
+                        out.push(minijinja::Value::from(vec![k, v]));
+                    }
+                    return Ok(minijinja::Value::from(out));
+                }
+                _ => {}
+            }
+        }
+        Err(minijinja::Error::from(minijinja::ErrorKind::UnknownMethod))
+    });
     env
+}
+
+/// Flask `tojson`: `json.dumps(sort_keys=True, ensure_ascii=True)` に < > & ' の逃がしを足したもの。
+pub fn flask_tojson(v: &serde_json::Value) -> String {
+    let text = crate::trace::py_json_sorted(v);
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\'' => out.push_str("\\u0027"),
+            c if (c as u32) < 0x80 => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{:04x}", u));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn build_state(conf: AppConfig, token: String, port: u16, settings: UserSettings, shutdown: Arc<Notify>) -> Shared {
@@ -148,6 +196,22 @@ pub fn router(state: Shared) -> Router {
         .route("/api/easy/char-check", post(crate::easy::api_char_check))
         .route("/api/easy/char-clean", post(crate::easy::api_char_clean))
         .route("/api/easy/values", post(crate::easy::api_values))
+        .route("/settings", get(crate::settings_page::page))
+        .route("/api/settings/state", get(crate::settings_page::api_state))
+        .route("/api/settings/save", post(crate::settings_page::api_save))
+        .route("/api/settings/db-files", get(crate::settings_page::api_db_files))
+        .route("/api/settings/db-choices", get(crate::settings_page::api_db_choices))
+        .route("/api/settings/db-forget", post(crate::settings_page::api_db_forget))
+        .route("/api/settings/db-clear", post(crate::settings_page::api_db_clear))
+        .route("/api/settings/open-db", post(crate::settings_page::api_open_db))
+        .route("/api/settings/dbs", get(crate::settings_page::api_dbs))
+        .route("/api/settings/dbs/save", post(crate::settings_page::api_dbs_save))
+        .route("/api/settings/dbs/delete", post(crate::settings_page::api_dbs_delete))
+        .route("/api/fs/list", get(crate::settings_page::api_fs_list))
+        .route("/api/dist/state", get(crate::settings_page::api_dist_state))
+        .route("/api/dist/export", post(crate::settings_page::api_dist_export))
+        .route("/api/dist/reapply", post(crate::settings_page::api_dist_reapply))
+        .route("/api/dist/remove", post(crate::settings_page::api_dist_remove))
         .fallback(not_found)
         .layer(middleware::from_fn(write_lock))
         .layer(middleware::from_fn_with_state(state.clone(), security))
@@ -367,6 +431,10 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 
 fn is_known_route(path: &str) -> bool {
     matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
+        || path == "/settings"
+        || path.starts_with("/api/settings/")
+        || path.starts_with("/api/fs/")
+        || path.starts_with("/api/dist/")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -450,9 +518,19 @@ pub fn network_id() -> String {
 }
 
 pub fn shell_context(st: &AppState, active: &str, headers: &HeaderMap) -> JValue {
+    shell_context_badge(st, active, headers, None)
+}
+
+/// `settings` の見出し(画面が決めたもの。無ければ、まだ対策済にしていないエラーの数)。
+pub fn shell_context_badge(st: &AppState, active: &str, headers: &HeaderMap, settings_badge: Option<(String, String)>) -> JValue {
+    let settings_badge = settings_badge.or_else(|| {
+        let n = crate::why_sheet::open_errors_cached();
+        if n > 0 { Some((format!("エラー{n}件"), "todo".to_string())) } else { None }
+    });
+    let (sb, sk) = settings_badge.unwrap_or_else(|| (String::new(), "todo".into()));
     let nav = vec![
         context! { key => "list", label => "一覧", url => "/list", note => "表を選んで見る・直す・印刷・出力", badge => "", badge_kind => "todo", ready => true },
-        context! { key => "settings", label => "設定", url => "/settings", note => "接続先・パス・この端末", badge => "", badge_kind => "todo", ready => true },
+        context! { key => "settings", label => "設定", url => "/settings", note => "接続先・パス・この端末", badge => sb, badge_kind => sk, ready => true },
     ];
     let (db, db_path) = db_ribbon(st);
     let s = crate::auth::Auth::new(&st.settings, &st.conf).current();
