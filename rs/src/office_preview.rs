@@ -24,8 +24,9 @@ const NS_S: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
-const PAGE: &str = include_str!("../assets/office_page.html");
-pub const TAB_SCRIPT: &str = include_str!("../assets/office_tabs.js");
+// Windows の git は取り出すときに改行を CRLF にすることがあるので、Python と同じ LF に揃えて使う
+static PAGE: LazyLock<String> = LazyLock::new(|| include_str!("../assets/office_page.html").replace("\r\n", "\n"));
+static TAB_SCRIPT: LazyLock<String> = LazyLock::new(|| include_str!("../assets/office_tabs.js").replace("\r\n", "\n"));
 
 /// プレビューできない(理由は文で)。
 #[derive(Debug)]
@@ -332,7 +333,7 @@ pub fn page(path: &Path, kind: &str, inner: &str, script: &str, full: bool) -> S
     let script_tag = if script.is_empty() { String::new() } else { format!("<script>{script}</script>") };
     // 型紙の印は 1 回ずつ置き換える(中身に同じ印の文字があっても後から置き換えない)
     let mut out = String::with_capacity(PAGE.len() + inner.len());
-    let mut rest = PAGE;
+    let mut rest = PAGE.as_str();
     while let Some(i) = rest.find("@@") {
         out.push_str(&rest[..i]);
         let after = &rest[i + 2..];
@@ -381,7 +382,7 @@ pub fn xlsx_html(path: &Path, data: Option<&[u8]>, banner_text: &str) -> Result<
         bodies.push_str(&format!("<section class='sheet' data-s='{i}'{}>{note}{table}</section>", if i == 0 { "" } else { " hidden" }));
     }
     let inner = format!("{}{}{bodies}", banner(banner_text), sheet_bar(&tabs, sheets.len() - shown.len()));
-    Ok(page(path, "Excel", &inner, TAB_SCRIPT, false))
+    Ok(page(path, "Excel", &inner, &TAB_SCRIPT, false))
 }
 
 /// Excel がシートごとに作った PDF を、シートのタブで 1 枚ずつ(Python `pdf_sheets_html`)。
@@ -397,7 +398,7 @@ pub fn pdf_sheets_html(path: &Path, sheets: &[(String, bool, String)], src: impl
         }
     }
     let frame = "<iframe id='pdf' title='シートの PDF'></iframe>";
-    page(path, "Excel", &format!("{}{bodies}{frame}", sheet_bar(&tabs, hidden)), TAB_SCRIPT, true)
+    page(path, "Excel", &format!("{}{bodies}{frame}", sheet_bar(&tabs, hidden)), &TAB_SCRIPT, true)
 }
 
 // ------------------------------------------------------------------
@@ -501,6 +502,12 @@ mod tests {
         assert_eq!(col_name(27), "AB");
         assert_eq!(col_index("AB12"), 27);
         assert_eq!(col_index("12"), -1);
+    }
+
+    #[test]
+    fn templates_use_lf() {
+        assert!(!PAGE.contains('\r') && !TAB_SCRIPT.contains('\r'));
+        assert_eq!(PAGE.matches("@@").count(), 16);
     }
 
     #[test]
