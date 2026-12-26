@@ -4,7 +4,7 @@
 > 進めたら更新する(作業目的・未完了・次にすることを最新に)。
 
 ## 作業目的
-**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R7 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 46 件)。次は R8(記録を読む側: ログの画面・なぜなぜ・エラー一覧)。**R8 のあと R9 には入らない**(指示待ち)。
+**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R8 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 48 件)。**いまは止まって R9 の前のランチャー連携の指示を待つ**(R9 に自動で入らない)。
 以前から: DBビューア(VBA の汎用システムを Python Web に移植したもの)の改修と不具合修正。
 ブランチ `claude/practical-faraday-uaqid6` に push(PR は頼まれたときだけ)。最新は 0.47.0。
 
@@ -16,7 +16,7 @@
 - `/api/list/value` が無い行で空を返す件: 保留(利用者の判断待ち)
 
 ## 次にすること
-- Rust 移行 R8: 設計書の F3 の読む側(app/routes/log.py・presenters/log_view・why_sheet の書く側・前の場所のログ)。終わったら止まって R9 の指示を待つ。R4b の PDF 化(go=1)は Office の入った実機で確かめる/api/list/cell・value は R7。FORMAT・VBADATE は使う所を移すときに
+- Rust 移行: R9 の前のランチャー連携の指示を待つ。R7 の push(d56ac1b)の CI はデスクトップ版の起動確かめ(scripts/desktop_smoke.py の「exe を止めても残ったプロセス」)で落ちた。R7 の差分とは別の所。R8 の push の CI で同じ所が落ちるか見る。R4b の PDF 化(go=1)は Office の入った実機で確かめる/api/list/cell・value は R7。FORMAT・VBADATE は使う所を移すときに
 - 0.46.3 を入れてもらい、足して開く・状態を再確認が終わるか確かめてもらう。消えた設定は配布設定の読み込み直しか、選び直しで戻す
 
 ## 重要な決まり・決定
@@ -42,7 +42,7 @@
 - CI run 56 の画面の試験(かんたん設定)が Windows で落ちた → 起動 URL から入るようにして run 57 は通った(原因は確定していない)
 
 ## 完了(短く)
-- Rust R0 土台 / R1 DB 接続・一覧・権限 / R2 書く道・頭書き・記録(jsonl)・書く要求の 1 つずつ・自動終了(R0 の取りこぼし) / R3a ログイン・権限の画面・管理者パスワード・かんたん設定・見えない文字 / R3b 設定画面・接続先・配布設定(Windows のパスは paths::py_resolve で揃える) / R4a ファイルを探す・開く・プレビュー・try-place(difflib を移した。警告の間引きは logging::warn_fmt で文の型) / R4b Excel・Word のプレビュー・cscript の PDF 化・片付け(型紙は rs/assets/office_*。include_str の改行は LF に揃える) / R5a 出力・印刷(CP932 は Python から作った表。型紙は rs/assets/gen_r5.py で作る) / R5b 帳票・一覧 SQL(sql_builder.rs)・FORMAT/VBADATE(db::register_functions) / R6a 表を持ってくる・取り込み元を読む部品(source_db.rs)・Access の変換部品(accdb.rs) / R6b 長時間処理(jobs.rs)・Access 取り込み・処理中は落とさない / R7 レコード画面・一覧のマス直し(record.rs)/ ログに合言葉付き URL を書かない
+- Rust R0 土台 / R1 DB 接続・一覧・権限 / R2 書く道・頭書き・記録(jsonl)・書く要求の 1 つずつ・自動終了(R0 の取りこぼし) / R3a ログイン・権限の画面・管理者パスワード・かんたん設定・見えない文字 / R3b 設定画面・接続先・配布設定(Windows のパスは paths::py_resolve で揃える) / R4a ファイルを探す・開く・プレビュー・try-place(difflib を移した。警告の間引きは logging::warn_fmt で文の型) / R4b Excel・Word のプレビュー・cscript の PDF 化・片付け(型紙は rs/assets/office_*。include_str の改行は LF に揃える) / R5a 出力・印刷(CP932 は Python から作った表。型紙は rs/assets/gen_r5.py で作る) / R5b 帳票・一覧 SQL(sql_builder.rs)・FORMAT/VBADATE(db::register_functions) / R6a 表を持ってくる・取り込み元を読む部品(source_db.rs)・Access の変換部品(accdb.rs) / R6b 長時間処理(jobs.rs)・Access 取り込み・処理中は落とさない / R7 レコード画面・一覧のマス直し(record.rs)/ R8 記録を読む側(log_api.rs・why_sheet.rs の書く側)/ ログに合言葉付き URL を書かない
 - 0.46.3〜0.46.6 設定が消える・重い調べ・起動失敗の見せ方 / 0.47.0 「＋ 絞り込みを足す」
 - 0.38〜0.43 かんたん設定・見えない文字 / 0.44 PID の使い回し / 0.45 表を削除・接続先 / 0.46 構造点検の改善 1〜6 / 全体像のページ更新
 

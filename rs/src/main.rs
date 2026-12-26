@@ -40,6 +40,7 @@ mod trace;
 mod simple;
 mod vba;
 mod launch_guard;
+mod log_api;
 mod logging;
 mod pyval;
 mod paths;

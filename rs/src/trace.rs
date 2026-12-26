@@ -31,6 +31,8 @@ pub struct ReqCtx {
     pub path: String,
     pub method: String,
     pub sent: Value,
+    /// 要求を受けた時刻(思わぬエラーの「かかった時間」)
+    pub t0: Option<std::time::Instant>,
 }
 
 tokio::task_local! {
@@ -484,13 +486,78 @@ fn lines_of(paths: &[PathBuf]) -> Vec<Map<String, Value>> {
 
 /// 新しい順(Python `read(days, only_problems=…, limit=…)`。言葉での絞り込みは R8)。
 pub fn read(days: i64, only_problems: bool, limit: usize) -> Vec<Map<String, Value>> {
+    read_q(days, only_problems, "", limit)
+}
+
+/// 新しい順。`q` は記録番号・利用者・PC・種類・文言・中身のどれかに含まれる言葉(空白で区切ると全部を含むもの)。
+pub fn read_q(days: i64, only_problems: bool, q: &str, limit: usize) -> Vec<Map<String, Value>> {
     let mut recs = lines_of(&files(days));
     if only_problems {
         recs.retain(|r| matches!(r.get("lv").and_then(Value::as_str), Some("WARN") | Some("ERROR")));
     }
+    let words: Vec<String> = q.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if !words.is_empty() {
+        recs.retain(|r| {
+            let text = py_json(&Value::Object(r.clone())).to_lowercase();
+            words.iter().all(|w| text.contains(w))
+        });
+    }
     recs.reverse();
     recs.truncate(limit.max(1));
     recs
+}
+
+/// 記録ファイルの名前から PC 名。
+pub fn pc_of(p: &std::path::Path) -> String {
+    let pat = Regex::new(&format!(r"^(?:{}|{})(?P<pc>.+)_(?P<day>\d{{8}}){}$", regex::escape(PREFIX), regex::escape(LEGACY_PREFIX), regex::escape(SUFFIX))).unwrap();
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    pat.captures(&name).map(|m| m["pc"].to_string()).unwrap_or_default()
+}
+
+fn iso(v: Option<&Value>) -> Option<chrono::NaiveDateTime> {
+    let s = match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => crate::pyval::str_of(v),
+        None => "None".into(),
+    };
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(&s, f) {
+            return Some(t);
+        }
+    }
+    chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// Python `datetime.fromisoformat(t)`(読めなければ None)。
+pub fn parse_iso(v: Option<&Value>) -> Option<chrono::NaiveDateTime> {
+    iso(v)
+}
+
+/// 記録番号の出来事と、その前後(同じ画面・同じ PC の ±15 分。直近 30 日)。見つからなければ None。
+/// 最初の 1 行の時刻が読めなければ Err(Python では例外)。
+pub fn chain(rid: &str) -> Result<Option<Vec<Map<String, Value>>>, String> {
+    let recs = lines_of(&files(30));
+    let Some(first) = recs.iter().find(|r| r.get("rid").and_then(Value::as_str) == Some(rid)).cloned() else { return Ok(None) };
+    let t0 = iso(first.get("t")).ok_or_else(|| format!("Invalid isoformat string: {}", crate::pyval::repr(first.get("t").unwrap_or(&Value::Null))))?;
+    let (lo, hi) = (t0 - chrono::Duration::minutes(15), t0 + chrono::Duration::minutes(15));
+    let s = |m: &Map<String, Value>, k: &str| m.get(k).filter(|v| crate::list::truthy(Some(v))).map(crate::pyval::str_of).unwrap_or_default();
+    let (sid, pc) = (s(&first, "sid"), s(&first, "pc"));
+    let near = |r: &Map<String, Value>| {
+        let Some(t) = iso(r.get("t")) else { return false };
+        if t < lo || t > hi {
+            return false;
+        }
+        if r.get("rid").and_then(Value::as_str) == Some(rid) {
+            return true;
+        }
+        // Python `r.get("pc") != pc`(pc は最初の行の PC 名。無ければ "")
+        if r.get("pc") != Some(&json!(pc)) {
+            return false;
+        }
+        // 同じ画面の出来事、画面の無い出来事(長時間処理・起動終了)
+        (!sid.is_empty() && r.get("sid") == Some(&json!(sid))) || !crate::list::truthy(r.get("sid"))
+    };
+    Ok(Some(recs.iter().filter(|r| near(r)).cloned().collect()))
 }
 
 pub fn cleanup(keep_days: i64) -> usize {

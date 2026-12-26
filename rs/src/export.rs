@@ -60,6 +60,11 @@ pub fn encode_cp932(text: &str) -> Vec<u8> {
 // ------------------------------------------------------------------
 // 出し方
 // ------------------------------------------------------------------
+/// Python `csv.writer(delimiter=sep, lineterminator="\r\n", quoting=QUOTE_MINIMAL)` の 1 行(ほかの部品から使う口)。
+pub fn csv_line(fields: &[String], sep: char) -> String {
+    csv_row(fields, sep)
+}
+
 /// Python `csv.writer(delimiter=sep, lineterminator="\r\n", quoting=QUOTE_MINIMAL)` の 1 行。
 fn csv_row(fields: &[String], sep: char) -> String {
     let mut out = String::new();

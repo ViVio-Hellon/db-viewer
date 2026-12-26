@@ -216,6 +216,13 @@ pub fn router(state: Shared) -> Router {
         .route("/record", get(crate::record::page))
         .route("/master", get(crate::record::to_list))
         .route("/browse", get(crate::record::to_list))
+        .route("/api/log/client", post(crate::log_api::api_client))
+        .route("/api/log/events", get(crate::log_api::api_events))
+        .route("/api/log/chain", get(crate::log_api::api_chain))
+        .route("/api/log/open", post(crate::log_api::api_open))
+        .route("/api/log/sheet", get(crate::log_api::api_sheet).post(crate::log_api::api_save_sheet))
+        .route("/api/log/export", post(crate::log_api::api_export))
+        .route("/api/log/summary", get(crate::log_api::api_summary))
         .route("/api/record/form", post(crate::record::api_form))
         .route("/api/record/execute", post(crate::record::api_execute))
         .route("/api/record/choices", post(crate::record::api_choices))
@@ -284,6 +291,7 @@ async fn record(req: Request, next: Next) -> Response {
         path: if query.is_empty() { path.clone() } else { crate::trace::clean_path(&format!("{path}?{query}")) },
         method: method.to_string(),
         sent: sent.clone(),
+        t0: Some(t0),
     };
     let static_v = path.starts_with("/static/") && !query_param(Some(&query), "v").is_empty();
     let req = Request::from_parts(parts, Body::from(bytes));
@@ -397,7 +405,12 @@ pub fn server_error(what: &str) -> Response {
 pub fn server_error_typed(kind: &str, what: &str) -> Response {
     let ctx = crate::trace::current_ctx().unwrap_or_default();
     crate::logging::error_no_trace("app", &format!("思わぬエラー rid={} {} {}\n{what}", ctx.rid, ctx.method, ctx.path.split('?').next().unwrap_or("")));
-    crate::trace::event_exc("error.server", what, "ERROR", Some(json!({"sent": ctx.sent})), &[("st", json!(500))], kind);
+    let ms = ctx.t0.map(|t| (t.elapsed().as_secs_f64() * 1000.0).round() as i64);
+    let mut extra = vec![("st", json!(500))];
+    if let Some(ms) = ms {
+        extra.push(("ms", json!(ms)));
+    }
+    crate::trace::event_exc("error.server", what, "ERROR", Some(json!({"sent": ctx.sent})), &extra, kind);
     let message = format!("思わぬエラーが起きました。記録番号 {} を管理者に伝えてください(設定 →「ログ」で中身を見られます)。", ctx.rid);
     let mut body = error_json("server_error", &message);
     body["rid"] = json!(ctx.rid);
@@ -469,6 +482,7 @@ fn is_known_route(path: &str) -> bool {
         || path.starts_with("/api/dist/")
         || path.starts_with("/api/file/")
         || path.starts_with("/api/record/")
+        || path.starts_with("/api/log/")
         || matches!(path, "/api/export" | "/api/export/settings" | "/api/export/open" | "/api/print" | "/report/preview" | "/api/report/run")
 }
 

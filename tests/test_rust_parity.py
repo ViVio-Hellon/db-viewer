@@ -1935,5 +1935,140 @@ class RustParityR7ViewOnlyTest(_TwinBase):
         self.both("/api/list/cell", {"key": "1", "column": "作業名", "value": "x", "seen": ""})
 
 
+# ----------------------------------------------------------------------
+# R8: 記録を読む側(ログの API・なぜなぜシート・エラー一覧の CSV)
+# ----------------------------------------------------------------------
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR8Test(_TwinBase):
+    def raw_records(self, srv):
+        out = []
+        for f in sorted((srv.dir / "logs" / "dbviewer").glob("dbviewer_記録_*.jsonl")):
+            out += [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines() if x.strip()]
+        return out
+
+    def rids(self, srv):
+        return sorted({r.get("rid") for r in self.raw_records(srv) if r.get("rid")}, key=len, reverse=True)
+
+    def mask(self, srv, v):
+        def drop_tb(x):                                   # トレースバックは Python にしか無い
+            if isinstance(x, dict):
+                if isinstance(x.get("exc"), dict):
+                    x["exc"].pop("tb", None)
+                if x.get("ev") == "app.start":                # 起動の中身(Python の版・Rust の版)は違って当然
+                    x.pop("data", None)
+                for y in x.values():
+                    drop_tb(y)
+            elif isinstance(x, list):
+                for y in x:
+                    drop_tb(y)
+        v = json.loads(json.dumps(v)) if not isinstance(v, str) else v
+        drop_tb(v)
+        t = json.dumps(self._norm(srv, v), ensure_ascii=False)
+        for rid in self.rids(srv):
+            t = t.replace(rid, "<rid>")
+        t = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?", "<t>", t)
+        t = re.sub(r"\d\d/\d\d \d\d:\d\d:\d\d", "<time>", t)
+        t = re.sub(r'"(ms|sid)": ("[^"]*"|[0-9.]+)', '"\\1": "<x>"', t)
+        t = re.sub(r"\(\d+(\.\d+)? ms\)|時間 [0-9.]+ ms", "<ms>", t)
+        v = json.loads(t)
+        if isinstance(v, dict) and isinstance(v.get("draft"), str):   # トレースバックの場所(Python にしか無い)
+            v["draft"] = re.sub(r"\n  場所   : [^\n]*", "", v["draft"])
+        return v
+
+    def both_log(self, path, body=None, method="GET"):
+        got = []
+        for srv in (self.py, self.rs):
+            p = path(srv) if callable(path) else path
+            b = body(srv) if callable(body) else body
+            st, _, r = srv.get(p, method=method, body=b) if method == "POST" else srv.get(p)
+            got.append((st, self.mask(srv, r)))
+        if got[0] != got[1]:
+            self.fail(f"{path if not callable(path) else '(版ごと)'} {str(body)[:100]}\n" + "\n".join(_diff_lines(got[0], got[1])[:40]))
+        return got[0]
+
+    def first_rid(self, srv, ev, lv=None):
+        return next(r["rid"] for r in reversed(self.raw_records(srv)) if r.get("ev") == ev and r.get("rid") and (lv is None or r.get("lv") == lv))
+
+    def test_logs(self):
+        # 記録を作る: 断られた操作・思わぬエラー・画面の中のエラー・ふつうの操作
+        for srv in (self.py, self.rs):
+            srv.get("/api/record/execute", method="POST", body={"mode": "修正", "key": ""})            # 思わぬエラー(500)
+            srv.get("/api/record/form", method="POST", body={"mode": "修正"})                          # 断り(422)
+            srv.get("/api/log/client", method="POST", body={"message": "x is undefined", "source": "list.js", "line": 3,
+                                                             "page": "/list?t=秘密", "stack": "", "crumbs": ["a", "b"], "extra": 1})
+            srv.get("/api/log/client", method="POST", body={})
+            srv.get("/api/export", method="POST", body={"columns": ["a"], "rows": [["1"]], "name": "x"})
+        self.both_log("/api/log/summary")
+        for q in ("", "?only=all", "?only=errors", "?only=" + _q("だめ") + "&days=x&limit=0", "?days=1&limit=5&q=" + _q("undefined"),
+                  "?pc=NLM-NGY-240638&only=all", "?pc=" + _q("ほか"), "?q=" + _q("修正 断"), "?only=all&q=" + _q("ＦＯＲＭ")):
+            self.both_log("/api/log/events" + q)
+        self.both_log("/api/log/chain")
+        self.both_log("/api/log/chain?rid=nai")
+        for ev, lv in (("error.server", None), ("request", "WARN"), ("error.client", None), ("export", None)):
+            self.both_log(lambda srv: "/api/log/chain?rid=" + self.first_rid(srv, ev, lv))
+        self.both_log("/api/log/sheet")
+        self.both_log("/api/log/sheet?rid=nai")
+        for body in ({}, {"rid": "  "}, lambda srv: {"rid": self.first_rid(srv, "error.server"), "status": "doing", "whys": ["一つめ", 2, None, "  "],
+                                                     "measure": "直す" * 300, "by": ""},
+                     lambda srv: {"rid": self.first_rid(srv, "error.client"), "status": "done", "whys": "x", "by": "田中"},
+                     lambda srv: {"rid": self.first_rid(srv, "error.server"), "status": "知らない"}):
+            self.both_log("/api/log/sheet", body, method="POST")
+        self.both_log(lambda srv: "/api/log/sheet?rid=" + self.first_rid(srv, "error.server"))
+        self.both_log("/api/log/events?only=errors")
+        self.both_log("/api/log/summary")
+        for body in ({}, {"days": "x", "only": "all"}, {"days": 0, "q": "undefined"}):
+            got = self.both_log("/api/log/export", body, method="POST")
+        csvs = []
+        for srv in (self.py, self.rs):
+            f = sorted((srv.dir / "logs" / "dbviewer" / "書き出し").glob("*.csv"))
+            self.assertEqual(len(f), 3)
+            import csv as _csv
+            import io as _io
+            got = []
+            for x in f:
+                rows = list(_csv.reader(_io.StringIO(x.read_bytes().decode("cp932"), newline="")))
+                for r in rows[1:]:
+                    r[10] = ""                                  # 例外の場所(トレースバック。Python にしか無い)
+                got.append(self.mask(srv, rows))
+            csvs.append(got)
+            self.assertTrue(all(x.read_bytes().endswith(b"\r\n") for x in f))
+        self.assertEqual(csvs[0], csvs[1])
+        self.assertIn("対策済", json.dumps(csvs[0], ensure_ascii=False))     # 後から書き直したなぜなぜが効く
+        if os.name != "nt":
+            self.both_log("/api/log/open", {}, method="POST")
+
+    def test_old_place_and_other_pc(self):
+        """前の置き場所(ツール名のフォルダの 1 つ上)・ほかの PC の記録・ほかのツールの行・前の名前のなぜなぜ。"""
+        import datetime as _dt
+        day = _dt.date.today().strftime("%Y%m%d")
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        for srv in (self.py, self.rs):
+            base = srv.dir / "logs"
+            lines = [{"t": now, "lv": "ERROR", "ev": "error.server", "rid": "old00001", "pc": "古いPC", "msg": "前の場所"},
+                     {"t": now, "lv": "ERROR", "ev": "error.server", "rid": "oth00001", "app": "nippou", "msg": "ほかのツール"},
+                     {"t": now, "lv": "WARN", "ev": "request", "rid": "old00002", "pc": "古いPC", "st": 409, "msg": ""}, "こわれた行"]
+            (base / f"記録_古いPC_{day}.jsonl").write_text(
+                "\n".join(x if isinstance(x, str) else json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+            (base / "dbviewer" / f"dbviewer_記録_ほかPC_{day}.jsonl").write_text(json.dumps(
+                {"t": now, "lv": "ERROR", "ev": "error.client", "rid": "pc000001", "pc": "ほかPC", "msg": "ほかの PC", "data": {"reason": "r"}},
+                ensure_ascii=False) + "\n", encoding="utf-8")
+            (base / "なぜなぜ_古いPC.jsonl").write_text(json.dumps({"t": now, "rid": "old00001", "status": "done", "whys": ["前"]},
+                                                              ensure_ascii=False) + "\n", encoding="utf-8")
+        for q in ("?only=all", "?only=errors", "?pc=" + _q("古いPC"), "?q=old000"):
+            got = self.both_log("/api/log/events" + q)
+        ev = self.both_log("/api/log/events?only=all")[1]
+        rows = ev["rows"]
+        rids = {r["rid"] for r in rows}
+        self.assertTrue({"old00001", "old00002"} <= rids, rids)
+        self.assertIn("ほかPC", ev["pcs"])
+        self.assertIn("ほかの PC", [r["msg"] for r in rows])
+        self.assertNotIn("oth00001", rids)                          # ほかのツールの行は読まない
+        self.assertEqual(next(r["sheet"] for r in rows if r["rid"] == "old00001"), "対策済")
+        for rid in ("old00001", "old00002", "pc000001", "oth00001"):
+            self.both_log("/api/log/chain?rid=" + rid)
+        self.both_log("/api/log/sheet?rid=old00001")
+        self.both_log("/api/log/summary")
+
+
 if __name__ == "__main__":
     unittest.main()
