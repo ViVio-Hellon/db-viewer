@@ -228,37 +228,9 @@ fn replace_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     r
 }
 
-/// 名前の . と .. を畳み、あるところまでは本当の場所にする(Python `Path.resolve()`)。
+/// Python `Path.resolve()`。
 fn resolve_loose(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
-    let mut norm = PathBuf::new();
-    for c in abs.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                norm.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => norm.push(other.as_os_str()),
-        }
-    }
-    let mut base = norm.clone();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&base) {
-            let mut out = real;
-            for r in rest.iter().rev() {
-                out.push(r);
-            }
-            return out;
-        }
-        match (base.file_name().map(|n| n.to_os_string()), base.parent().map(Path::to_path_buf)) {
-            (Some(n), Some(parent)) => {
-                rest.push(n);
-                base = parent;
-            }
-            _ => return norm,
-        }
-    }
+    crate::paths::py_resolve(p)
 }
 
 /// この PC の中だけの場所か(ローカル領域・この人のフォルダ)。共有フォルダは違う。

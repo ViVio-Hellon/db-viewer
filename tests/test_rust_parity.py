@@ -468,6 +468,16 @@ def _mask_times(v):
     return v
 
 
+def _mask_dirs(srv, text):
+    """版ごとの場所を <dir>・<side> に伏せる。そのままの形・JSON で逃がした形(Windows の \\ は \\\\ になる)・
+    本当の場所(Windows の短い名前 RUNNER~1 を長い名前に戻した形)のどれでも。"""
+    for path, mark in ((srv.dir, "<dir>"), (srv.dir.parent, "<side>")):
+        forms = {str(path), str(path.resolve())}
+        for form in sorted(forms, key=len, reverse=True):
+            text = text.replace(json.dumps(form)[1:-1], mark).replace(form, mark)
+    return text
+
+
 def _diff_lines(a, b, p=""):
     """違うところだけを短く(python | rust)。"""
     if type(a) is not type(b):
@@ -522,8 +532,7 @@ class _TwinBase(unittest.TestCase):
         cls._tmp.cleanup()
 
     def _norm(self, srv, value):
-        text = json.dumps(value, ensure_ascii=False)
-        text = text.replace(json.dumps(str(srv.dir))[1:-1], "<dir>").replace(json.dumps(str(srv.dir.parent))[1:-1], "<side>")
+        text = _mask_dirs(srv, json.dumps(value, ensure_ascii=False))
         text = _STAMP.sub("<stamp>", text)
         v = _mask_times(json.loads(text))
         if isinstance(v, dict):
@@ -738,7 +747,7 @@ class RustParityR3aTest(_TwinBase):
         for srv in (self.py, self.rs):
             st, _, b = srv.request(path, token=False)
             html = RustParityR0Test._mask(b.decode("utf-8"), srv.token)
-            got.append((st, html.replace(str(srv.dir), "<dir>").replace(str(srv.dir.parent), "<side>")))
+            got.append((st, _mask_dirs(srv, html)))
         if got[0] != got[1]:
             import difflib
             self.fail(f"{path} の HTML が違います:\n" + "\n".join(list(difflib.unified_diff(
@@ -1016,7 +1025,7 @@ class RustParityR3bTest(_TwinBase):
                     got = {}
                     for f in sorted(d.iterdir()):
                         text = f.read_bytes().decode("utf-8")
-                        text = text.replace(json.dumps(str(srv.dir))[1:-1], "<dir>").replace(json.dumps(str(srv.dir.parent))[1:-1], "<side>")
+                        text = _mask_dirs(srv, text)
                         text = re.sub(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d", "<now>", text)
                         text = re.sub(r'"pbkdf2\$[^"]+"', '"<pw>"', text)
                         got[f.name] = text
