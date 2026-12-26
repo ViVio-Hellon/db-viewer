@@ -125,7 +125,8 @@ fn convert(st: &AppState, src: &Path) -> Result<PathBuf, String> {
     let out = work.join(format!("表を持ってくる_{stem}_{}.sqlite3", chrono::Local::now().format("%Y%m%d_%H%M%S")));
     if let Err(e) = crate::accdb::import_accdb(src, &out, None) {
         let _ = std::fs::remove_file(&out);
-        return Err(e);
+        // cscript・TSV の失敗はその文のまま、ほかは「変換できませんでした」を添える(Python と同じ)
+        return Err(if e.kind == "BridgeError" { e.message } else { format!("Access を変換できませんでした。{}", e.message) });
     }
     if let Some((_, old)) = cached {
         let _ = std::fs::remove_file(old);
@@ -156,7 +157,9 @@ fn suspect_rows(path: &Path, table: &str, columns: &[String]) -> i64 {
 
 /// ドロップされたファイルを手元の作業フォルダへ置く。(置いた場所, 断る理由)。
 pub fn save_upload(st: &AppState, filename: &str, data: &[u8]) -> Result<PathBuf, String> {
-    let name = filename.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
+    // Python `Path(name.replace("\\", "/")).name`: ファイル名の部分だけ(Windows では頭のドライブ「C:」も外れる)。
+    // フォルダやドライブを含む名前で、置き場所の外へ書かせない
+    let name = crate::local_paths::name(Path::new(&filename.replace('\\', "/")));
     let suf = crate::files::py_suffix(&name).to_lowercase();
     if ![".accdb", ".mdb", ".sqlite3", ".db"].contains(&suf.as_str()) {
         return Err("Access(.accdb / .mdb)か sqlite3(.sqlite3 / .db)のファイルを落としてください。".into());

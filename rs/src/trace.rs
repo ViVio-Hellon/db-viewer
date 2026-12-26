@@ -273,10 +273,15 @@ pub fn event(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(&
 
 /// 例外つき(Python の exc=)。トレースバックは Rust には無いので空。
 pub fn event_exc(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(&str, Value)], exc_type: &str) -> Value {
-    event_full(ev, msg, level, data, fields, Some(exc_type))
+    event_full(ev, msg, level, data, fields, Some((exc_type, msg)))
 }
 
-fn event_full(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(&str, Value)], exc: Option<&str>) -> Value {
+/// 例外の文が出来事の文と違うとき(Python `trace.event(..., exc=exc)` の `exc.msg` は `str(exc)`)。
+pub fn event_exc_msg(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(&str, Value)], exc_type: &str, exc_msg: &str) -> Value {
+    event_full(ev, msg, level, data, fields, Some((exc_type, exc_msg)))
+}
+
+fn event_full(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(&str, Value)], exc: Option<(&str, &str)>) -> Value {
     let mut rec = Map::new();
     rec.insert("t".into(), json!(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string()));
     rec.insert("lv".into(), json!(level));
@@ -305,8 +310,8 @@ fn event_full(ev: &str, msg: &str, level: &str, data: Option<Value>, fields: &[(
     if let Some(d) = data {
         rec.insert("data".into(), summarize(&d, 0));
     }
-    if let Some(t) = exc {
-        rec.insert("exc".into(), json!({"type": t, "msg": summarize(&json!(msg), 0), "tb": []}));
+    if let Some((t, m)) = exc {
+        rec.insert("exc".into(), json!({"type": t, "msg": summarize(&json!(m), 0), "tb": []}));
     }
     let rec = Value::Object(rec);
     if !logging::is_ready() {
@@ -341,6 +346,11 @@ pub fn capture(logger: &str, level: &str, msg: &str, module: &str) {
 
 /// 間引く鍵を文の型(Python の `record.msg`: 値を入れる前の文)で決める。値が違っても同じ警告は 1 分に 1 度。
 pub fn capture_keyed(logger: &str, level: &str, msg: &str, module: &str, template: &str) {
+    capture_full(logger, level, msg, module, template, None)
+}
+
+/// 例外つき(Python `log.exception`)。
+pub fn capture_full(logger: &str, level: &str, msg: &str, module: &str, template: &str, exc: Option<(&str, &str)>) {
     if !CAPTURE_ON.load(std::sync::atomic::Ordering::SeqCst) || logger.starts_with("dbviewer.trace") {
         return;
     }
@@ -363,7 +373,7 @@ pub fn capture_keyed(logger: &str, level: &str, msg: &str, module: &str, templat
     if skipped > 0 {
         data["間引いた数"] = json!(skipped);
     }
-    event(if error { "log.error" } else { "log.warning" }, msg, if error { "ERROR" } else { "WARN" }, Some(data), &[]);
+    event_full(if error { "log.error" } else { "log.warning" }, msg, if error { "ERROR" } else { "WARN" }, Some(data), &[], exc);
 }
 
 // ------------------------------------------------------------------

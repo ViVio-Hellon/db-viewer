@@ -49,7 +49,7 @@ class _Server:
         self.kind = kind
         self.dir = root / kind
         app_json = self.dir / "app.json"
-        self.dir.mkdir()
+        self.dir.mkdir(exist_ok=True)                    # 試験によっては、版のフォルダに先に物を置いておく
         conf = json.loads((ROOT / "config" / "app.json").read_text(encoding="utf-8"))
         conf["server"]["roles"]["main"]["port"] = port
         conf["server"]["port_retry"] = 0
@@ -1644,8 +1644,10 @@ class RustParityR6aTest(_TwinBase):
         self.upload_both("", b"x")
         self.both("/api/settings/table-bring/upload", {"x": 1})
         for srv in (self.py, self.rs):
-            # 引用符の中の \x は x に戻る(werkzeug と同じ)。ふつうのブラウザはファイル名だけを送る
-            self.assertEqual((srv.dir / "local" / "work" / "表を持ってくる" / "C:xyドロップ.db").read_bytes(), b"SQLite format 3\x00 small")
+            # 引用符の中の \x は x に戻る(werkzeug と同じ)。Windows では頭のドライブ C: も外れる。
+            # ふつうのブラウザはファイル名だけを送る
+            name = "xyドロップ.db" if os.name == "nt" else "C:xyドロップ.db"
+            self.assertEqual((srv.dir / "local" / "work" / "表を持ってくる" / name).read_bytes(), b"SQLite format 3\x00 small")
 
     def get_both(self, path):
         return self.both(path, None, method="GET")
@@ -1690,6 +1692,94 @@ class RustParityR6aViewOnlyTest(_TwinBase):
     def test_view_only(self):
         self.both("/api/settings/table-bring", lambda srv: {"path": str(srv.dir.parent / "x.sqlite3"), "tables": ["a"]})
         self.both("/api/settings/table-refresh", {"tables": ["a"]})
+
+
+# ----------------------------------------------------------------------
+# R6b: 長時間処理(/api/jobs・中断に倒す)と Access 取り込みの始め方
+# ----------------------------------------------------------------------
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR6bTest(_TwinBase):
+    @classmethod
+    def _extra(cls, side, db):
+        kind = side.name.split("_")[0]
+        cache = side / kind / "local" / "cache"
+        cache.mkdir(parents=True)
+        step = {"label": "表A を書き込み中", "started_at": 1766000001.5, "finished_at": 0.0, "ok": True}
+        done = {"id": "aaaaaaaaaaaa", "kind": "accdb_import", "label": "Access → .sqlite3 変換", "state": "done", "pct": 100,
+                "message": "", "started_at": 1766000000.0, "finished_at": 1766000009.25, "ok": True, "summary": "2 表 / 10 行",
+                "error": "", "steps": [{**step, "label": "Access を読み取り中(cscript)", "finished_at": 1766000002.0},
+                                       {**step, "finished_at": 1766000009.0}, {**step, "label": "本体ファイルを差し替え中",
+                                                                                "started_at": 1766000009.0, "finished_at": 1766000009.25}]}
+        running = {**done, "id": "bbbbbbbbbbbb", "state": "running", "pct": 40, "message": "表A を書き込み中", "finished_at": 0.0,
+                   "ok": False, "summary": "", "steps": [{**step, "label": "x", "finished_at": 1766000001.5, "ok": False}, step]}
+        (cache / "jobs.json").write_text(json.dumps({"running": running, "recent": [done, {"id": 1}]}, ensure_ascii=False),
+                                         encoding="utf-8")
+        (side / "偽物.accdb").write_bytes(b"\x00\x01 not access")
+        (side / "ただの.txt").write_text("x", encoding="utf-8")
+        (side / "出力先").mkdir()
+        return {}
+
+    def jobs_both(self):
+        def mask(v):
+            text = json.dumps(v, ensure_ascii=False)
+            text = re.sub(r'"elapsed_sec": [0-9.]+', '"elapsed_sec": "<s>"', text)
+            text = re.sub(r'"id": "[0-9a-f]{12}"', '"id": "<id>"', text)
+            text = re.sub(r"id=[0-9a-f]{12}", "id=<id>", text)
+            return json.loads(text)
+        got = []
+        for srv in (self.py, self.rs):
+            st, _, b = srv.get("/api/jobs")
+            got.append((st, mask(self._norm(srv, b))))
+        self.assertEqual(got[0], got[1])
+        return got[0][1]
+
+    def test_jobs_and_import(self):
+        import time
+        j = self.jobs_both()
+        self.assertEqual([x["state"] for x in j["recent"]][:2], ["interrupted", "done"])
+        self.assertEqual(j["recent"][0]["error"], "アプリが終了したため、途中で止まっています")
+        for body in ({}, {"accdb_source": "  "}, {"accdb_source": "無い.accdb"},
+                     lambda srv: {"accdb_source": str(srv.dir.parent / "ただの.txt")},
+                     lambda srv: {"accdb_source": str(srv.dir.parent / "偽物.accdb"), "accdb_target": str(srv.dir.parent / "無い/x.sqlite3")}):
+            self.both("/api/settings/accdb-import", body)
+        self.get_both("/api/settings/state")                      # 元の場所は覚えた
+        if os.name != "nt":                                       # Windows では cscript が本当に動くので、始めるところは試さない
+            for target in ("出力先", "出力先/名前.txt", ""):
+                got = []
+                for srv in (self.py, self.rs):
+                    st, _, b = srv.get("/api/settings/accdb-import", method="POST",
+                                       body={"accdb_source": str(srv.dir.parent / "偽物.accdb"),
+                                             "accdb_target": str(srv.dir.parent / target) if target else ""})
+                    b = json.loads(re.sub(r'"(id|elapsed_sec)": ("?)[0-9a-f.]+\2', '"\\1": "<x>"', json.dumps(b, ensure_ascii=False)))
+                    if isinstance(b.get("job"), dict):        # 始めた直後は作業のスレッドがどこまで進んだかが版ごとに違う(順番は決まっていない)
+                        for k in ("message", "pct", "steps", "steps_total"):
+                            b["job"][k] = "<進み具合>"
+                    got.append((st, self._norm(srv, b)))
+                self.assertEqual(json.dumps(got[0], ensure_ascii=False, sort_keys=True), json.dumps(got[1], ensure_ascii=False, sort_keys=True), target)
+                for _ in range(100):                              # 終わるのを待つ(cscript が無いのですぐ失敗する)
+                    if not any(srv.get("/api/jobs")[2]["busy"] for srv in (self.py, self.rs)):
+                        break
+                    time.sleep(0.1)
+                j = self.jobs_both()
+                self.assertEqual(j["recent"][0]["state"], "failed")
+                self.assertIn("cscript.exe が見つかりません", j["recent"][0]["error"])
+        self.get_both("/api/settings/state")
+        self.assertEqual([srv.get("/api/health")[2]["job"] for srv in (self.py, self.rs)], [None, None])
+
+        def mask(recs):
+            out = []
+            for r in recs:
+                t = re.sub(r"id=[0-9a-f]{12}", "id=<id>", json.dumps(r, ensure_ascii=False))
+                out.append(json.loads(re.sub(r'"job": "[0-9a-f]{12}"', '"job": "<id>"', t)))
+            return out
+        a, b = mask(self.records(self.py)), mask(self.records(self.rs))
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") == "accdb.convert"]), 5)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+    def get_both(self, path):
+        return self.both(path, None, method="GET")
 
 
 if __name__ == "__main__":

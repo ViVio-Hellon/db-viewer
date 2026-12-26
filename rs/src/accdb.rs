@@ -22,6 +22,34 @@ pub type Progress<'a> = &'a dyn Fn(i64, &str);
 #[derive(Debug)]
 pub struct BridgeError(pub String);
 
+/// 取り込みの失敗(Python の例外の型の名前と文)。cscript・TSV の失敗は BridgeError。
+#[derive(Debug)]
+pub struct ImportFail {
+    pub kind: String,
+    pub message: String,
+}
+
+impl From<BridgeError> for ImportFail {
+    fn from(e: BridgeError) -> Self {
+        ImportFail { kind: "BridgeError".into(), message: e.0 }
+    }
+}
+
+fn sql_fail(e: &rusqlite::Error) -> ImportFail {
+    let constraint = matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation);
+    ImportFail { kind: if constraint { "IntegrityError" } else { "OperationalError" }.into(), message: crate::simple::sql_err(e) }
+}
+
+fn io_fail(e: &std::io::Error, p: &Path) -> ImportFail {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => "FileNotFoundError",
+        std::io::ErrorKind::PermissionDenied => "PermissionError",
+        std::io::ErrorKind::AlreadyExists => "FileExistsError",
+        _ => "OSError",
+    };
+    ImportFail { kind: kind.into(), message: crate::logging::os_error_text(e, p) }
+}
+
 #[derive(Clone)]
 pub struct Column {
     pub name: String,
@@ -315,20 +343,20 @@ fn swap_in(tmp: &Path, target: &Path) -> std::io::Result<Option<PathBuf>> {
 }
 
 /// 表を sqlite3 に書く(Python `write_sqlite`)。
-pub fn write_sqlite(tables: &[Table], target: &Path, progress: Option<Progress>) -> Result<ImportResult, String> {
+pub fn write_sqlite(tables: &[Table], target: &Path, progress: Option<Progress>) -> Result<ImportResult, ImportFail> {
     let started = Instant::now();
     let mut result = ImportResult { target: target.to_path_buf(), ..Default::default() };
     if let Some(p) = target.parent() {
-        crate::paths::make_dirs(p).map_err(|(e, p)| crate::logging::os_error_text(&e, &p))?;
+        crate::paths::make_dirs(p).map_err(|(e, p)| io_fail(&e, &p))?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", target.display()));
     if tmp.exists() {
-        std::fs::remove_file(&tmp).map_err(|e| crate::logging::os_error_text(&e, &tmp))?;
+        std::fs::remove_file(&tmp).map_err(|e| io_fail(&e, &tmp))?;
     }
     let total = tables.len().max(1);
     let key_item = "管理番号";
     {
-        let conn = Connection::open(&tmp).map_err(|e| crate::simple::sql_err(&e))?;
+        let conn = Connection::open(&tmp).map_err(|e| sql_fail(&e))?;
         let r = (|| -> rusqlite::Result<()> {
             conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; BEGIN")?;
             for (i, t) in tables.iter().enumerate() {
@@ -375,13 +403,13 @@ pub fn write_sqlite(tables: &[Table], target: &Path, progress: Option<Progress>)
             conn.execute_batch("COMMIT")
         })();
         if let Err(e) = r {
-            return Err(crate::simple::sql_err(&e));
+            return Err(sql_fail(&e));
         }
     }
     if let Some(p) = progress {
         p(95, "本体ファイルを差し替え中");
     }
-    result.backup = swap_in(&tmp, target).map_err(|e| crate::logging::os_error_text(&e, target))?;
+    result.backup = swap_in(&tmp, target).map_err(|e| io_fail(&e, target))?;
     result.elapsed_sec = started.elapsed().as_secs_f64();
     crate::logging::info(LOGGER, &format!("sqlite3 を作りました: {} ({}, {:.1}秒)", target.display(), result.summary(), result.elapsed_sec));
     for w in &result.warnings {
@@ -390,24 +418,24 @@ pub fn write_sqlite(tables: &[Table], target: &Path, progress: Option<Progress>)
     Ok(result)
 }
 
-pub fn import_tsv_dir(dir: &Path, target: &Path, progress: Option<Progress>) -> Result<ImportResult, String> {
+pub fn import_tsv_dir(dir: &Path, target: &Path, progress: Option<Progress>) -> Result<ImportResult, ImportFail> {
     if let Some(p) = progress {
         p(5, "TSV を読み込み中");
     }
     let tables = read_tsv_dir(dir);
     if tables.is_empty() {
-        return Err(format!("TSV が見つかりません: {}", dir.display()));
+        return Err(BridgeError(format!("TSV が見つかりません: {}", dir.display())).into());
     }
     write_sqlite(&tables, target, progress)
 }
 
 /// Access → sqlite3(一時フォルダに TSV を作って消す)。
-pub fn import_accdb(accdb: &Path, target: &Path, progress: Option<Progress>) -> Result<ImportResult, String> {
+pub fn import_accdb(accdb: &Path, target: &Path, progress: Option<Progress>) -> Result<ImportResult, ImportFail> {
     if let Some(p) = progress {
         p(2, "Access を読み取り中(cscript)");
     }
     let tmp = std::env::temp_dir().join(format!("dbviewer_accdb_{}", uuid::Uuid::new_v4().simple()));
-    let r = dump_accdb(accdb, &tmp.join("dump"), Duration::from_secs(600)).map_err(|e| e.0).and_then(|out| import_tsv_dir(&out, target, progress));
+    let r = dump_accdb(accdb, &tmp.join("dump"), Duration::from_secs(600)).map_err(ImportFail::from).and_then(|out| import_tsv_dir(&out, target, progress));
     let _ = std::fs::remove_dir_all(&tmp);
     r
 }
@@ -421,4 +449,109 @@ mod tests {
         assert_eq!(unescape("\\N"), None);
         assert_eq!(unescape("a\\tb\\nc\\\\d\\x").as_deref(), Some("a\tb\nc\\d\\x"));
     }
+}
+
+// ------------------------------------------------------------------
+// 取り込みを始める(Python `presenters/settings.start_accdb_import` と `/api/settings/accdb-import`)
+// ------------------------------------------------------------------
+use crate::web::AppState;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use std::sync::Arc;
+
+const REFUSE_NO_SOURCE: &str = "no_source";
+const REFUSE_BUSY: &str = "busy";
+const REFUSE_BAD_INPUT: &str = "bad_input";
+
+struct Started {
+    ok: bool,
+    message: String,
+    reason: &'static str,
+    field: &'static str,
+    job: Option<crate::jobs::Job>,
+}
+
+fn no(message: String, reason: &'static str, field: &'static str) -> Started {
+    Started { ok: false, message, reason, field, job: None }
+}
+
+/// `.accdb` を `.sqlite3` に変換して、指定の場所に保存する(長時間処理)。
+fn start_import(st: &AppState, source: &str, target: &str) -> Started {
+    let saved = st.settings.get_str("accdb_source");
+    let text = crate::pyval::strip(if source.is_empty() { &saved } else { source }).to_string();
+    if text.is_empty() {
+        return no("元の .accdb を指定してください。".into(), REFUSE_NO_SOURCE, "accdb_source");
+    }
+    if !source.is_empty() {
+        st.settings.save("accdb_source", json!(text));
+    }
+    let root = crate::app_config::app_root();
+    let src = crate::paths::resolve_dir(&text, &root);
+    if !src.is_file() {
+        return no(format!("アクセス許可がないか、ファイルが存在しないため参照できません。\n{}", crate::local_paths::norm(&src).display()), REFUSE_BAD_INPUT, "accdb_source");
+    }
+    let name = crate::local_paths::name(&src);
+    let suf = crate::files::py_suffix(&name).to_lowercase();
+    if suf != ".accdb" && suf != ".mdb" {
+        return no("元は Access のファイル(.accdb / .mdb)を指定してください。".into(), REFUSE_BAD_INPUT, "accdb_source");
+    }
+    let stem = name[..name.len() - crate::files::py_suffix(&name).len()].to_string();
+    let out_text = crate::pyval::strip(target).to_string();
+    let mut dest = if out_text.is_empty() {
+        crate::shared::Shared::new(&st.settings, &st.conf).server_dir().join(format!("{stem}.sqlite3"))
+    } else {
+        crate::paths::resolve_dir(&out_text, &root)
+    };
+    if dest.is_dir() {
+        dest = dest.join(format!("{stem}.sqlite3"));
+    }
+    let dname = crate::local_paths::name(&dest);
+    let dsuf = crate::files::py_suffix(&dname).to_lowercase();
+    if dsuf != ".sqlite3" && dsuf != ".db" {
+        // Python `with_suffix(".sqlite3")`(いちばん後ろの拡張子を替える。無ければ足す)
+        let base = &dname[..dname.len() - crate::files::py_suffix(&dname).len()];
+        dest = crate::local_paths::parent(&dest).join(format!("{base}.sqlite3"));
+    }
+    let dest = crate::local_paths::norm(&dest);
+    let parent = crate::local_paths::parent(&dest);
+    if !parent.is_dir() {
+        return no(format!("保存先のフォルダがありません: {}", parent.display()), REFUSE_BAD_INPUT, "accdb_target");
+    }
+    st.settings.save("accdb_target", json!(dest.display().to_string()));
+    let (s2, d2) = (src.clone(), dest.clone());
+    let work: crate::jobs::Work = Box::new(move |progress| {
+        let p = |pct: i64, m: &str| progress(pct, m, true);
+        match import_accdb(&s2, &d2, Some(&p)) {
+            Ok(r) => Ok(crate::jobs::Outcome { summary: r.summary(), ok: true }),
+            Err(f) => Err(crate::jobs::Failure { kind: f.kind, message: f.message }),
+        }
+    });
+    match crate::jobs::start("accdb_import", "Access → .sqlite3 変換", work) {
+        Ok(job) => Started { ok: true, message: format!("変換を始めました: {name} → {}", dest.display()), reason: "", field: "", job: Some(job) },
+        Err(running) => no(format!("{}を実行中です。終わってからもう一度押してください。", running.label), REFUSE_BUSY, ""),
+    }
+}
+
+fn import_inner(st: &AppState, hd: &HeaderMap, raw: &[u8]) -> Response {
+    let b = match crate::list::body_obj(hd, raw) {
+        Ok(b) => b,
+        Err(e) => return crate::web::server_error(&e),
+    };
+    let s = |k: &str| b.get(k).map(crate::pyval::str_of).unwrap_or_default();
+    let r = start_import(st, &s("accdb_source"), &s("accdb_target"));
+    crate::trace::event("accdb.convert", &r.message, if r.ok { "INFO" } else { "WARN" },
+        Some(json!({"source": b.get("accdb_source"), "target": b.get("accdb_target"), "reason": r.reason})), &[]);
+    if !r.ok {
+        let status = if r.reason == REFUSE_BUSY { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        return (status, Json(json!({"error": {"code": r.reason, "message": r.message, "field": r.field}}))).into_response();
+    }
+    Json(json!({"ok": true, "message": r.message, "job": r.job.as_ref().map(crate::jobs::job_dict)})).into_response()
+}
+
+pub async fn api_import(State(st): State<Arc<AppState>>, headers: HeaderMap, b: Bytes) -> Response {
+    crate::trace::blocking(move || import_inner(&st, &headers, &b)).await.unwrap_or_else(|e| crate::web::server_error(&e.to_string()))
 }

@@ -178,6 +178,11 @@ pub fn error(name: &str, msg: &str) {
     write(name, "ERROR", msg);
     crate::trace::capture(&logger_name(name), "ERROR", msg, name);
 }
+/// ERROR と例外(Python `log.exception("…%s…", 値)`)。記録には例外の型と文を添える。
+pub fn error_exc(name: &str, template: &str, msg: &str, exc_type: &str, exc_msg: &str) {
+    write(name, "ERROR", msg);
+    crate::trace::capture_full(&logger_name(name), "ERROR", msg, name, template, Some((exc_type, exc_msg)));
+}
 /// 記録(jsonl)には別に残すときの ERROR(Python の extra={"no_trace": True})。
 pub fn error_no_trace(name: &str, msg: &str) {
     write(name, "ERROR", msg)

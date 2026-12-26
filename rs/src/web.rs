@@ -211,6 +211,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/settings/table-bring/upload", post(crate::table_bring::api_upload).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024 + 1024 * 1024)))
         .route("/api/settings/table-bring", post(crate::table_bring::api_bring))
         .route("/api/settings/table-refresh", post(crate::table_bring::api_refresh))
+        .route("/api/settings/accdb-import", post(crate::accdb::api_import))
+        .route("/api/jobs", get(crate::jobs::api_jobs))
         .route("/api/fs/list", get(crate::settings_page::api_fs_list))
         .route("/api/file/preview", get(crate::files::api_preview))
         .route("/api/file/check", post(crate::files::api_check))
@@ -449,7 +451,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_known_route(path: &str) -> bool {
-    matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
+    matches!(path, "/" | "/list" | "/login" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/session" | "/api/login" | "/api/logout" | "/api/jobs") || path.starts_with("/static/") || path.starts_with("/api/list/") || path.starts_with("/api/easy/")
         || path == "/settings"
         || path.starts_with("/api/settings/")
         || path.starts_with("/api/fs/")
@@ -688,7 +690,7 @@ async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
         "stage_key": stage_key,
         "startup_error": st.startup_error.lock().unwrap().clone(),
         "uptime_sec": uptime,
-        "job": null,
+        "job": crate::jobs::running_note(),
         "db_mtime": db_mtime(&st),
     }))
 }
@@ -739,18 +741,26 @@ async fn alive(headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::
     Json(json!({"ok": true, "watching": true}))
 }
 
-/// 安全な停止(Python `shutdown`)。長時間処理(R6)が無いので、いまは「処理中」は無い。
-async fn shutdown(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::Value> {
+/// 安全な停止(Python `shutdown`)。
+async fn shutdown(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let force = truthy(body_json(&headers, &body).get("force"));
+    // 実行中の長時間処理があるときは、止めずに理由を返す(取り込みの途中で落とすと DB が中途半端に残る)
+    let running = crate::jobs::busy_labels();
+    if !running.is_empty() && !force {
+        return (StatusCode::CONFLICT, Json(json!({"stopped": false, "reason": "busy", "running": running,
+            "message": "実行中の処理があります。中断して終了しますか?"}))).into_response();
+    }
     crate::logging::info("app.routes.health", &format!("停止要求を受け付けました (force={})", if force { "True" } else { "False" }));
-    crate::trace::event("app.stop", "終了の操作で終了します", "INFO", Some(json!({"force": force, "running": []})), &[]);
+    let busy = !running.is_empty();
+    crate::trace::event("app.stop", &format!("終了の操作で終了します{}", if busy { "(実行中の処理を中断)" } else { "" }), if busy { "WARN" } else { "INFO" },
+        Some(json!({"force": force, "running": running})), &[]);
     let n = st.shutdown.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         n.notify_waiters();
         n.notify_one();
     });
-    Json(json!({"stopped": true, "message": "終了します"}))
+    Json(json!({"stopped": true, "message": "終了します"})).into_response()
 }
 
 #[cfg(test)]

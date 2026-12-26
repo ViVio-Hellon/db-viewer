@@ -9,6 +9,7 @@ mod db_files;
 mod accdb;
 mod difflib;
 mod import_diag;
+mod jobs;
 mod source_db;
 mod table_bring;
 mod export;
@@ -91,7 +92,7 @@ async fn main() {
                 std::process::exit(0);
             }
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("{}: {}", e.kind, e.message);
                 std::process::exit(1);
             }
         }
@@ -213,13 +214,13 @@ async fn run(open: bool) -> i32 {
             None => logging::warn("launcher", &format!("業務DBが見つかりません: {}", if sh.is_set() { path.display().to_string() } else { String::new() })),
         }
     }
-    // 画面が居なくなったら終わる(停止は /api/shutdown と同じ道。処理中の判断は長時間処理を移す R6 で)
+    // 画面が居なくなったら終わる(停止は /api/shutdown と同じ道。長時間処理が走っているあいだは落とさない)
     {
         let n = notify.clone();
         idle::install(Box::new(move || {
             n.notify_waiters();
             n.notify_one();
-        }), Box::new(|| false));
+        }), Box::new(|| !jobs::busy_labels().is_empty()));
     }
     state.ready.store(true, Ordering::SeqCst);
     *state.stage.lock().unwrap() = ("起動完了".into(), "done".into());
