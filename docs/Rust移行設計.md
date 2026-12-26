@@ -117,6 +117,7 @@ Start.vbs / start.bat / stop.bat → DBViewer.exe を起こすだけに書き換
 ## 9. 進み具合
 | 段 | 状態 | 中身・確かめたこと |
 |---|---|---|
+| R4b | 済(2026-12-26) | Excel・Word のプレビュー: .xlsx・.xlsm をシートのタブで 1 枚ずつ表に(日付の書式・共有文字・隠しシートの数・2,000 行 × 100 列まで)、.docx を段落・見出し・太字・表に。古い .xls・.doc と標準で読めないものは、その PC の Excel・Word に PDF にしてもらう(cscript と Python 版と同じ `office_pdf.vbs`。待つ画面・シートごとの PDF・6 つまで覚える・90 秒で止める)。起こした Excel・Word の PID と作成時刻を覚え、その PID だけを止める(`runtime/office_processes.json`。起動時と終わるときに残りを片付ける)。zip と XML は Rust の部品(zip・roxmltree)で読む。見た目の型紙は Python から作った `rs/assets/office_page.html`・`office_tabs.js`(差分試験が古さを見張る)。差分試験 +2 件(8 種のファイルのプレビューが 1 字も違わない・型紙) |
 | R4a | 済(2026-12-26) | ファイルの列: 押す前に探す(`/api/file/check`)・現物を開く(`/api/file/open`。Windows は ShellExecute)・プレビュー(`/api/file/preview`。PDF・画像・テキスト(UTF-8 か Shift_JIS)・URL の枠・同じ名前がいくつもあるときに選ばせる窓)、場所の決まりを試す(`/api/easy/try-place`)。探し方(サブフォルダの目録 5 分・全角半角を問わない名前・`*`・文字列で探す・似た名前)、届かない `\\PC名\…` の読み替え(PC 名の頭の抜け・この PC の同じフォルダ・デスクトップ)、どこまで辿れたかの説明。似た名前の順を揃えるため Python の `difflib` を移した。記録の警告の間引きを Python と同じく「文の型」で見る道も足した。差分試験 +2 件(60 余りの要求の答え・プレビューの中身と頭書き・記録・try-place 14 通り) |
 | R3b | 済(2026-12-26) | 設定画面(`/settings`。点検の欄・タブの印・状態)、`/api/settings/state`・`save`(接続先・記録の置き場所・出力先・参照先など。壊れた DB は断る)・`db-files`・`db-choices`・`db-forget`・`db-clear`・`open-db`・`dbs`(接続先の一覧を足す・直す・消す。ほかの PC が先に変えていたら書かない)、フォルダを選ぶ(`/api/fs/list`。デスクトップ・ドライブ)、配布設定(`/api/dist/state`・`export`・`reapply`・`remove`。中身の指紋・はじめに読む.txt・管理者の鍵)と起動時の読み込み、エラーの数の印(なぜなぜシートの未解決)。起動時に「いまいるフォルダ」をローカル領域の work へ移す(Python と同じ)。取り込み元の開き方(写し → 読み取り専用 → 素のパス)の知らせを揃えた。差分試験 +5 件(状態・画面の HTML が 1 字も違わない・保存と接続先・配布設定のファイルの中身・記録の置き場所・閲覧のみ) |
 | R3a | 済(2026-12-26) | ログイン・権限の画面(`/login`・`/api/session`・`/api/login`・`/api/logout`・`/api/easy/rights`)、設定ファイルを決める(`/api/easy/settings-file`)、管理者パスワード(PBKDF2-SHA256・20 万回。鍵は 30 分・5 回まちがえたら 30 秒)とアクセス権限の行を足す・直す・消す(`/api/easy/access/*`。書く前に控え・ほかの PC が先に変えていたら書かない)、かんたん設定(`/api/easy/state`・`columns`・`values`・`retire`)、見えない文字の点検・取り除き(`char-check`・`char-clean`)。記録にパスワードを残さない(送った値を伏せ字にする)。差分試験 +4 件 |
@@ -128,7 +129,7 @@ R0 で見つけて揃えた違い: テンプレートが `/` を `&#x2f;` にし
 帯の「権限」は R1 で揃えた(伏せるのをやめた)。R3 には権限の画面(行を足す・直す・消す)と管理者の鍵が残る。
 R2 で決めたこと: `/api/list/cell`・`/api/list/value`(VBA 形式の登録の決まり `editing.execute`: 履歴・採番を通る)は、レコード画面と同じ部品なので **R7 で一緒に移す**(いまの画面はどの表も simple の道なので呼ばれない)。
 R2 の違い(記録の中だけ): 思わぬエラーの記録の `exc.tb`(Python のトレースバック)は Rust では空。警告を記録に拾うときの `where`(Python はファイル名:行)は Rust ではモジュール名。同じ警告を 1 分に 1 度に間引くとき、Python は文の型で、Rust は文そのもので見る。起動の記録の `python`(版)は `runtime: rust` にした。
-R4a で後の段に回したもの: Excel・Word の中身を表と文にして見せる(.xlsx・.docx)・その PC の Excel・Word に PDF にしてもらう(cscript)・残った Excel・Word の片付けは R4b。R4a のあいだ、これらのプレビューは「まだ移していません」と出す。
+R4b の確かめの限り: 本物の Excel・Word に PDF にしてもらう道(go=1)は、Office の入った Windows でしか試せない(CI の Windows には Office が無い)。実機で確かめる。配る形(R10)には `dbviewer/office_bridge/office_pdf.vbs` を必ず入れる。
 R4a の違い: テキストの Shift_JIS は Rust では WHATWG の Shift_JIS で読む(Python の cp932 と、外字の範囲などで読める字が少し違うことがある。推測)。
 R3b で後の段に回したもの: `/api/settings/table-bring`・`table-refresh`・`accdb-import`(長い処理)は R6、記録の画面となぜなぜシートを書く側は R8。取り込み元の「手元への写し」は R6 で移す(いまは中身が sqlite3 かを確かめて読み取り専用で開く)。
 R3b の違い: OS の理由の文は Rust の文(Windows は `[WinError n] 文: '場所'` の形に揃えたが、文の言い回しが少し違うことがある)。

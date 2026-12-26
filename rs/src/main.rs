@@ -9,6 +9,8 @@ mod db_files;
 mod difflib;
 mod files;
 mod local_paths;
+mod office_bridge;
+mod office_preview;
 mod distribution;
 mod fs_browse;
 mod settings_page;
@@ -166,8 +168,10 @@ async fn run(open: bool) -> i32 {
     logging::info("server", &format!("待ち受け開始: {url} (mode=main)"));
     guard.write_lock(port, &token);
 
-    // 重い初期化(Python `_initialize`)。残った Excel・Word の片付けは R4 で移す
+    // 重い初期化(Python `_initialize`)
     {
+        // 前にプレビューで起こした隠れた Excel・Word が残っていれば止める(アプリごと止められたとき)
+        office_bridge::cleanup_leftovers("launcher");
         // 配布設定があれば、接続先を見るより先に読む(設定ファイル・開く DB の場所が入っている)
         let loaded = distribution::apply_on_start(&state);
         if !loaded.applied.is_empty() {
@@ -209,6 +213,8 @@ async fn run(open: bool) -> i32 {
             }
         })
         .await;
+    // 終わるときの片付け: プレビューで起こして残った隠れた Excel・Word を止める(Python `tidy_children`)
+    office_bridge::cleanup_leftovers("launcher");
     guard.release_own_lock();
     match served {
         Ok(()) => {

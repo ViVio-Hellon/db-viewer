@@ -1212,5 +1212,117 @@ class RustParityR4aTest(_TwinBase):
             self.both("/api/easy/try-place", body)
 
 
+# ----------------------------------------------------------------------
+# R4b: Excel・Word の中身を表と文にして見せる(Office に頼む道は、頼めない PC の断りと待つ画面まで)
+# ----------------------------------------------------------------------
+def _xlsx(path: Path, *, big: bool = False) -> None:
+    import zipfile
+    S = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' \
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    rows1 = ('<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="D1" t="inlineStr"><is><t>直に</t></is></c></row>'
+             '<row r="2"><c r="A2"><v>120.5</v></c><c r="B2"><v>0.30000000000000004</v></c><c r="C2" s="1"><v>45000</v></c>'
+             '<c r="D2" s="2"><v>45000.75</v></c><c r="E2" s="3"><v>0.5</v></c><c r="F2" t="b"><v>1</v></c></row>'
+             '<row r="4"><c r="A4" t="str"><v>式の答え &lt;b&gt;</v></c><c r="B4" t="e"><v>#DIV/0!</v></c><c r="C4" s="4"><v>45001</v></c>'
+             '<c r="D4"><v>1E+20</v></c><c t="s"><v>2</v></c><c><v>7</v></c></row><row r="6"/><row r="7"><c r="A7" t="s"><v>99</v></c></row>')
+    if big:
+        rows1 += "".join(f'<row r="{r}"><c r="A{r}"><v>{r}</v></c><c r="CZ{r}"><v>1</v></c><c r="CW{r}"><v>2</v></c></row>' for r in range(8, 2105))
+    files = {
+        "[Content_Types].xml": '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
+        "xl/workbook.xml": f'<?xml version="1.0" encoding="UTF-8"?><workbook {S}><workbookPr/><sheets>'
+                           '<sheet name="一覧&amp;表" sheetId="1" r:id="rId1"/><sheet name="隠し" sheetId="2" state="hidden" r:id="rId2"/>'
+                           '<sheet name="空" sheetId="3" r:id="rId3"/><sheet name="無い部品" sheetId="4" r:id="rId9"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                                      '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/>'
+                                      '<Relationship Id="rId3" Target="worksheets/sheet3.xml"/></Relationships>',
+        "xl/sharedStrings.xml": f'<sst {S}><si><t>番号</t></si><si><r><t>名</t></r><r><rPr><b/></rPr><t>前</t></r>'
+                                '<rPh><t>ナマエ</t></rPh></si><si><t xml:space="preserve"> 前後 </t></si></sst>',
+        "xl/styles.xml": f'<styleSheet {S}><numFmts><numFmt numFmtId="164" formatCode="yyyy/mm/dd"/>'
+                         '<numFmt numFmtId="165" formatCode="&quot;y&quot;#,##0"/></numFmts><cellXfs><xf numFmtId="0"/>'
+                         '<xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="20"/><xf numFmtId="165"/><xf numFmtId="164"/></cellXfs></styleSheet>',
+        "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData>{rows1}</sheetData></worksheet>',
+        "xl/worksheets/sheet2.xml": f'<worksheet {S}><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>',
+        "xl/worksheets/sheet3.xml": f'<worksheet {S}><sheetData><row r="1"><c r="A1" t="s"><v>x</v></c></row></sheetData></worksheet>',
+    }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for k, v in files.items():
+            z.writestr(k, v)
+
+
+def _docx(path: Path) -> None:
+    import zipfile
+    W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    body = ('<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>表題 &amp; &lt;x&gt;</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>見出し二</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="見出し ７"/></w:pPr><w:r><w:t>全角の見出し</w:t></w:r></w:p>'
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>太字だけ</w:t></w:r><w:r><w:t> </w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>一行目</w:t><w:br/><w:t>二行目</w:t><w:tab/><w:t>タブの後</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>一部太字</w:t></w:r></w:p>'
+            '<w:p/><w:p><w:r><w:t>   </w:t></w:r></w:p>'
+            '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>左</w:t></w:r></w:p><w:p><w:r><w:t>二段</w:t></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>右 &lt;</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc></w:tc></w:tr></w:tbl>'
+            '<w:p><w:r><w:drawing/><w:t>図のそば</w:t></w:r></w:p><w:sectPr/>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W}><w:body>{body}</w:body></w:document>')
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR4bTest(_TwinBase):
+    NAMES = ["表.xlsx", "大きい.xlsm", "文書.docx", "壊れ.xlsx", "空の箱.docx", "古い.xls", "古い.doc", "マクロ.docm"]
+
+    @classmethod
+    def _extra(cls, side, db):
+        import sqlite3
+        import zipfile
+        from contextlib import closing
+        d = side / "資料"
+        d.mkdir()
+        _xlsx(d / "表.xlsx")
+        _xlsx(d / "大きい.xlsm", big=True)
+        _docx(d / "文書.docx")
+        (d / "壊れ.xlsx").write_bytes(b"PK\x03\x04 broken")
+        with zipfile.ZipFile(d / "空の箱.docx", "w") as z:
+            z.writestr("x.txt", "x")
+        for n in ("古い.xls", "古い.doc", "マクロ.docm"):
+            (d / n).write_bytes(b"\xd0\xcf\x11\xe0 old")
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("CREATE TABLE 資料表 (資料 TEXT)")
+            c.executemany("INSERT INTO 資料表 VALUES (?)", [("資料/" + n,) for n in cls.NAMES])
+        return {(db, "資料表"): {"資料": {"input": "file"}}}
+
+    def test_assets_match_python(self):
+        """Rust に埋め込んだプレビューの型紙が、いまの Python の `_page`・`TAB_SCRIPT` から作ったものと同じ。"""
+        sys.path.insert(0, str(ROOT))
+        from dbviewer import office_preview as op
+
+        class P:
+            name = "@@NAME@@"
+            parent = "@@PARENT@@"
+        html = op._page(P(), "@@KIND@@", "@@INNER@@", script="@@SCRIPT@@")
+        html = html.replace('<body class="">', '<body class="@@BODYCLASS@@">')
+        html = html.replace("プレビュー(中身だけ。書式・図は出しません)", "@@MODE@@").replace("<script>@@SCRIPT@@</script>", "@@SCRIPTTAG@@")
+        msg = "rs/assets/office_page.html・office_tabs.js を作り直してください(Python のプレビューの型紙が変わった)"
+        self.assertEqual(html, (ROOT / "rs" / "assets" / "office_page.html").read_text(encoding="utf-8"), msg)
+        self.assertEqual(op.TAB_SCRIPT, (ROOT / "rs" / "assets" / "office_tabs.js").read_text(encoding="utf-8"), msg)
+
+    def test_previews(self):
+        for n in self.NAMES:
+            for extra in ("", "&go=1&sheet=0") if n.endswith((".xls", ".doc", ".docm")) and os.name != "nt" else ("",):
+                q = "table=" + _q("資料表") + "&column=" + _q("資料") + "&value=" + _q("資料/" + n) + extra
+                got = RustParityR4aTest.raw_both(self, "/api/file/preview?" + q)
+                if n == "表.xlsx":
+                    self.assertEqual(got[0], 200)
+                    self.assertIn("一覧&amp;表", got[4])
+                    self.assertIn("2023/03/15 18:00", got[4])
+                    self.assertIn("隠しシート 1 枚は出していません", got[4])
+                if n == "文書.docx":
+                    self.assertIn("<h2>表題 &amp; &lt;x&gt;</h2>", got[4])
+                if n == "大きい.xlsm":
+                    self.assertIn("2,000 行 × 100 列まで", got[4])
+        a, b = self.records(self.py), self.records(self.rs)
+        self.assertGreater(len(a), 5)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+
+
 if __name__ == "__main__":
     unittest.main()

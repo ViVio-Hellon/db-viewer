@@ -3,7 +3,7 @@
 //!
 //! **その列に入っている値だけ**を開く(どこのファイルでも開ける口にしない)。現物を開く のは決まった形式だけ。
 //! 相対パスは「参照ファイルの起点」から。ダウンロードはさせない(`Content-Disposition: inline`)。
-//! Excel・Word の中身を表と文にして見せる部分と、その PC の Excel・Word に PDF にしてもらう部分は R4b で移す。
+//! Excel・Word の中身は `office_preview`、その PC の Excel・Word に PDF にしてもらうのは `office_bridge`。
 
 use crate::db::{column_names, q, table_exists, text_of};
 use crate::difflib;
@@ -47,8 +47,6 @@ const OPEN_KINDS: [(&str, &str); 16] = [
 ];
 /// アプリの窓の中で HTML にして見せるもの(R4b)。
 const OFFICE_PREVIEW: [&str; 3] = [".xlsx", ".xlsm", ".docx"];
-/// その PC の Excel・Word に PDF にしてもらえる形式(Python `office_bridge.KINDS`。PDF にするのは R4b)。
-const OFFICE_KINDS: [(&str, &str); 6] = [(".xls", "Excel"), (".xlsx", "Excel"), (".xlsm", "Excel"), (".doc", "Word"), (".docx", "Word"), (".docm", "Word")];
 /// 名前で探すとき(拡張子を書かなかった)の順: Excel → Word → PDF → ほか。
 const FIND_ORDER: [&str; 16] = [".xlsx", ".xlsm", ".xls", ".docx", ".docm", ".doc", ".pdf", ".csv",
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".txt", ".log"];
@@ -747,11 +745,6 @@ fn suffix_of(p: &Path) -> String {
     py_suffix(&path_name(p))
 }
 
-fn office_label(p: &Path) -> Option<&'static str> {
-    let s = suffix_of(p).to_lowercase();
-    OFFICE_KINDS.iter().find(|(k, _)| *k == s).map(|x| x.1)
-}
-
 /// この PC で Excel・Word に頼めるか(Python `office_bridge.available`: Windows で cscript と VBScript があるか)。
 pub fn office_available() -> bool {
     cfg!(windows) && !cscript().is_empty() && worker_vbs().is_file()
@@ -805,12 +798,84 @@ fn is_executable(_p: &Path) -> bool {
     true
 }
 
-/// .xls / .doc(や標準で読めなかったもの): その PC の Excel・Word に PDF にしてもらう(R4b)。
-fn via_office(target: &Path, app: &str) -> Response {
-    if !office_available() {
-        return page(&format!("{} は {app} の形式です。この PC では {app} に頼めないので、プレビューできません(Windows で動かしてください)。「現物を開く」で見てください。", path_name(target)), 415);
+/// Excel・Word が PDF にするあいだの画面。すぐ同じ所を go=1 で開き直す。
+fn waiting(target: &Path, app: &str) -> Response {
+    let name = h(&path_name(target));
+    html(200, format!("<!doctype html><html lang='ja'><meta charset='utf-8'><title>{name}</title>\
+<style>body{{font:14px system-ui,'Yu Gothic UI',sans-serif;padding:32px;color:#1b2730;background:#f6f8f9}}\
+@media (prefers-color-scheme: dark){{body{{color:#e2eaef;background:#11191f}}}}</style>\
+<p><b>{name}</b></p><p>{app} で PDF にしています… (はじめは 10〜30 秒かかります。この窓は閉じずにお待ちください)</p>\
+<script>var u=new URL(location.href);u.searchParams.set('go','1');location.replace(u.toString());</script></html>"))
+}
+
+fn pdf(data: Vec<u8>, stem: &str) -> Response {
+    let mut r = Response::new(Body::from(data));
+    let hs = r.headers_mut();
+    hs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+    hs.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&format!("inline; filename*=UTF-8''{}.pdf", quote(stem, "/"))).unwrap());
+    hs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    r
+}
+
+/// Excel がシートごとに作った PDF。`sheet` が無ければシートのタブの画面、あればそのシートの PDF。
+fn sheets_page(uri: &Uri, target: &Path, got: &crate::office_bridge::Converted) -> Response {
+    let stem = py_stem(&path_name(target));
+    if let Some(raw) = arg(uri.query(), "sheet") {
+        let i = raw.parse::<usize>().ok().filter(|_| !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()));
+        let Some(sh) = i.and_then(|i| got.sheets.get(i)) else { return page("そのシートはありません。", 404) };
+        if sh.data.is_empty() {
+            return page(&format!("{}: {}", sh.name, if sh.note.is_empty() { "PDF にできませんでした" } else { &sh.note }), 422);
+        }
+        return pdf(sh.data.clone(), &format!("{stem}_{}", sh.name));
     }
-    page(&format!("{}: {app} で PDF にする道はまだ移していません(R4b)。「現物を開く」で見てください。", path_name(target)), 501)
+    let mut args: Vec<(String, String)> = query_pairs(uri.query()).into_iter().filter(|(k, _)| k != "sheet").collect();
+    match args.iter_mut().find(|(k, _)| k == "go") {
+        Some(x) => x.1 = "1".into(),
+        None => args.push(("go".into(), "1".into())),
+    }
+    let src = |i: usize| {
+        let mut a = args.clone();
+        a.push(("sheet".into(), i.to_string()));
+        format!("{}?{}", uri.path(), a.iter().map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v))).collect::<Vec<_>>().join("&"))
+    };
+    let rows: Vec<(String, bool, String)> = got.sheets.iter().map(|s| (s.name.clone(), !s.data.is_empty(), if s.data.is_empty() { "空".into() } else { String::new() })).collect();
+    html(200, crate::office_preview::pdf_sheets_html(target, &rows, src, got.hidden_sheets))
+}
+
+/// .xls / .doc(や標準で読めなかったもの): その PC の Excel・Word に PDF にしてもらう。
+fn via_office(uri: &Uri, target: &Path, table: &str, column: &str) -> Response {
+    let app = crate::office_bridge::app_label(crate::office_bridge::kind_of(target));
+    let name = path_name(target);
+    if !office_available() {
+        return page(&format!("{name} は {app} の形式です。この PC では {app} に頼めないので、プレビューできません(Windows で動かしてください)。「現物を開く」で見てください。"), 415);
+    }
+    if arg(uri.query(), "go").as_deref() != Some("1") {
+        return waiting(target, app);
+    }
+    let started = Instant::now();
+    let path_s = target.display().to_string();
+    let got = match crate::office_bridge::convert(target) {
+        Ok(g) => g,
+        Err(e) => {
+            crate::trace::event("file.preview_failed", &name, "WARN", Some(json!({"table": table, "column": column, "path": path_s, "code": e.code, "detail": e.detail})), &[]);
+            return page(&format!("{name}: {e}"), 422);
+        }
+    };
+    let sec = (started.elapsed().as_secs_f64() * 10.0).round_ties_even() / 10.0;
+    crate::trace::event("file.preview", &name, "INFO", Some(json!({"table": table, "column": column, "path": path_s, "via": app, "as": got.kind, "sec": sec})), &[]);
+    if got.kind == "sheets" {
+        return sheets_page(uri, target, &got);
+    }
+    if got.kind == "pdf" {
+        return pdf(got.data, &py_stem(&name));
+    }
+    let banner = format!("{app} で PDF にできなかったので、中身だけを出しています(書式・図は出しません)。");
+    let made = if got.kind == "xlsx" { crate::office_preview::xlsx_html(target, Some(&got.data), &banner) } else { crate::office_preview::docx_html(target, Some(&got.data), &banner) };
+    match made {
+        Ok(t) => html(200, t),
+        Err(crate::office_preview::PreviewError::Internal(m)) => crate::web::server_error(&m),
+        Err(e) => page(&format!("{name}: {e}"), 415),
+    }
 }
 
 fn refuse_page(r: Refuse) -> Response {
@@ -839,14 +904,24 @@ fn preview_inner(st: &AppState, uri: &Uri) -> Response {
     let suffix = suffix_of(&target).to_lowercase();
     let name = path_name(&target);
     if OFFICE_PREVIEW.contains(&suffix.as_str()) {
-        // 中身を表と文にして見せる道(office_preview)は R4b で移す
-        if !office_available() {
-            return page(&format!("{name}: Excel・Word の中身を見る道はまだ移していません(R4b)。"), 415);
-        }
-        return via_office(&target, office_label(&target).unwrap_or("Excel"));
+        let made = if suffix != ".docx" { crate::office_preview::xlsx_html(&target, None, "") } else { crate::office_preview::docx_html(&target, None, "") };
+        return match made {
+            Ok(t) => {
+                crate::trace::event("file.preview", &name, "INFO", Some(json!({"table": table, "column": column, "path": target.display().to_string()})), &[]);
+                html(200, t)
+            }
+            Err(crate::office_preview::PreviewError::Internal(m)) => crate::web::server_error(&m),
+            Err(e) => {
+                if !office_available() {
+                    return page(&format!("{name}: {e}"), 415);
+                }
+                crate::logging::info(LOGGER, &format!("標準では読めないので Office に頼みます: {} ({e})", target.display()));
+                via_office(uri, &target, &table, &column)
+            }
+        };
     }
-    if let Some(app) = office_label(&target) {
-        return via_office(&target, app);
+    if !crate::office_bridge::kind_of(&target).is_empty() {
+        return via_office(uri, &target, &table, &column);
     }
     let Some(mime) = PREVIEW_TYPES.iter().find(|(k, _)| *k == suffix).map(|x| x.1) else {
         let shown = suffix_of(&target);
