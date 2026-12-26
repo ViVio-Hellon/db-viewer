@@ -242,6 +242,11 @@ impl<'a> Auth<'a> {
     }
 }
 
+/// いまのログイン(記録に添える。切れたかどうかは見ない)。
+pub fn current_session() -> Option<Session> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn end() {
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }

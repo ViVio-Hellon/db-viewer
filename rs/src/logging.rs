@@ -66,6 +66,11 @@ pub fn init(default_base: PathBuf) {
     st.dir = Some(dir);
 }
 
+/// 置き場所が決まったか(init のあと)。
+pub fn is_ready() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).dir.is_some()
+}
+
 pub fn current_dir() -> PathBuf {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).dir.clone().unwrap_or_else(|| PathBuf::from("logs").join(TOOL_LOG_NAME))
 }
@@ -116,7 +121,7 @@ pub fn log_path_for_today() -> PathBuf {
 }
 
 fn write(name: &str, level: &str, msg: &str) {
-    let logger = if name == TOOL_LOG_NAME { TOOL_LOG_NAME.to_string() } else { format!("dbviewer.{name}") };
+    let logger = logger_name(name);
     let line = format!("{} | {} | {} | {}\n", Local::now().format("%Y/%m/%d %H:%M:%S"), logger, level, msg);
     let _ = std::io::stderr().write_all(line.as_bytes());
     // 置き場所が決まる前(init の前)はファイルに書かない(今いるフォルダに logs/ を作らない)
@@ -132,13 +137,28 @@ fn write(name: &str, level: &str, msg: &str) {
     }
 }
 
+fn logger_name(name: &str) -> String {
+    if name == TOOL_LOG_NAME || name.starts_with("dbviewer.") { name.to_string() } else { format!("dbviewer.{name}") }
+}
+
 pub fn info(name: &str, msg: &str) {
     write(name, "INFO", msg)
 }
+/// 記録(jsonl)には拾わない INFO(記録そのものの知らせ)。
+pub fn info_no_trace(name: &str, msg: &str) {
+    write(name, "INFO", msg)
+}
+/// WARNING。Python の CaptureHandler と同じく、記録(jsonl)にも 1 行残す。
 pub fn warn(name: &str, msg: &str) {
-    write(name, "WARNING", msg)
+    write(name, "WARNING", msg);
+    crate::trace::capture(&logger_name(name), "WARN", msg, name);
 }
 pub fn error(name: &str, msg: &str) {
+    write(name, "ERROR", msg);
+    crate::trace::capture(&logger_name(name), "ERROR", msg, name);
+}
+/// 記録(jsonl)には別に残すときの ERROR(Python の extra={"no_trace": True})。
+pub fn error_no_trace(name: &str, msg: &str) {
     write(name, "ERROR", msg)
 }
 

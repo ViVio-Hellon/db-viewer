@@ -124,9 +124,173 @@ pub fn router(state: Shared) -> Router {
         .route("/api/alive", post(alive))
         .route("/api/shutdown", post(shutdown))
         .route("/api/list/data", post(crate::list::api_data))
+        .route("/api/list/form", post(crate::list::api_form))
+        .route("/api/list/row-save", post(crate::list::api_row_save))
+        .route("/api/list/row-add", post(crate::list::api_row_add))
+        .route("/api/list/row-delete", post(crate::list::api_row_delete))
+        .route("/api/list/view", post(crate::list::api_view))
+        .route("/api/list/add-column", post(crate::list::api_add_column))
+        .route("/api/list/drop-table", post(crate::list::api_drop_table))
         .fallback(not_found)
+        .layer(middleware::from_fn(write_lock))
         .layer(middleware::from_fn_with_state(state.clone(), security))
+        .layer(middleware::from_fn(record))
         .with_state(state)
+}
+
+// ------------------------------------------------------------------
+// 記録(要求ごとに記録番号。書く操作・断り・エラーを残す)と、応答の頭書き
+// ------------------------------------------------------------------
+pub const QUIET_PATHS: [&str; 5] = ["/api/health", "/api/alive", "/api/jobs", "/favicon.ico", "/api/log/client"];
+pub const RID_HEADER: &str = "X-Request-Id";
+pub const SCREEN_HEADER: &str = "X-Screen-Id";
+pub const STATIC_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
+/// 応答に付ける印: 思わぬエラーを記録済み(Python g.recorded)。
+#[derive(Clone)]
+pub struct Recorded;
+
+fn is_json_type(ct: &str) -> bool {
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
+
+async fn record(req: Request, next: Next) -> Response {
+    let t0 = Instant::now();
+    let rid = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.unwrap_or_default();
+    let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let sent = if is_json_type(&ct) { serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null };
+    let path = percent_decode_path(parts.uri.path());
+    let query = parts.uri.query().unwrap_or("").to_string();
+    let method = parts.method.clone();
+    let ctx = crate::trace::ReqCtx {
+        rid: rid.clone(),
+        sid: parts.headers.get(SCREEN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+        path: if query.is_empty() { path.clone() } else { crate::trace::clean_path(&format!("{path}?{query}")) },
+        method: method.to_string(),
+        sent: sent.clone(),
+    };
+    let static_v = path.starts_with("/static/") && !query_param(Some(&query), "v").is_empty();
+    let req = Request::from_parts(parts, Body::from(bytes));
+    let keep = ctx.clone();
+    let res = crate::trace::TASK_CTX.scope(ctx, async move { next.run(req).await }).await;
+    let (mut parts, body) = res.into_parts();
+    let h = &mut parts.headers;
+    h.insert(RID_HEADER, HeaderValue::from_str(&rid).unwrap());
+    h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    h.insert("X-Frame-Options", HeaderValue::from_static("SAMEORIGIN"));
+    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    if path.starts_with("/static/") {
+        let v = if static_v { format!("public, max-age={STATIC_MAX_AGE}, immutable") } else { "no-cache".into() };
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_str(&v).unwrap());
+    } else {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        h.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    }
+    let recorded = parts.extensions.get::<Recorded>().is_some();
+    if path.starts_with("/static/") || QUIET_PATHS.contains(&path.as_str()) || recorded {
+        return Response::from_parts(parts, body);
+    }
+    let status = parts.status.as_u16();
+    let is_api = path.starts_with("/api/");
+    let rct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mime = rct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if method == Method::GET && status < 400 {
+        if !is_api && mime == "text/html" {
+            crate::trace::TASK_CTX.scope(keep, async { crate::trace::event("screen", "", "INFO", None, &[("st", json!(status))]) }).await;
+        }
+        return Response::from_parts(parts, body);
+    }
+    let ms = (t0.elapsed().as_secs_f64() * 1000.0).round() as i64;
+    let (body, err) = if is_json_type(&rct) {
+        let b = axum::body::to_bytes(body, MAX_BODY).await.unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null);
+        let mut err = v.get("error").cloned().filter(|e| !e.is_null() && e != &json!({}) && e != &json!("")).unwrap_or(json!({}));
+        if (err == json!({})) && v.is_object() && v.get("ok") == Some(&json!(false)) {
+            err = json!({"code": v.get("reason").cloned().unwrap_or(json!("")), "message": v.get("message").cloned().unwrap_or(json!(""))});
+        }
+        (Body::from(b), err)
+    } else {
+        (body, json!({}))
+    };
+    let (msg, code) = match &err {
+        serde_json::Value::Object(m) => (m.get("message").map(crate::settings_file::value_text).unwrap_or_default(), m.get("code").cloned().unwrap_or(json!(""))),
+        _ => (String::new(), json!("")),
+    };
+    let has_err = match &err {
+        serde_json::Value::Object(m) => !m.is_empty(),
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.is_empty(),
+        _ => true,
+    };
+    let level = if status >= 500 { "ERROR" } else if status >= 400 || has_err { "WARN" } else { "INFO" };
+    crate::trace::TASK_CTX
+        .scope(keep, async { crate::trace::event("request", &msg, level, Some(json!({"sent": sent, "reason": code})), &[("st", json!(status)), ("ms", json!(ms))]) })
+        .await;
+    Response::from_parts(parts, body)
+}
+
+fn percent_decode_path(p: &str) -> String {
+    let b = p.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() + 1 && i + 2 <= b.len() - 1 {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 書く要求は 1 つずつ通す(Python `_WRITE_LOCK`)。心拍と長時間処理の様子見は待たせない。
+static WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub const NO_LOCK_PREFIXES: [&str; 2] = ["/api/jobs", "/api/alive"];
+
+async fn write_lock(req: Request, next: Next) -> Response {
+    // 要求が来ている = 誰かが見ている(Python `_note_someone_is_here`)。心拍の口は除く
+    if req.uri().path() != "/api/alive" {
+        if let Some(w) = crate::idle::get() {
+            w.beat(req.headers().get(SCREEN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or(""), None, false);
+        }
+    }
+    let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && !NO_LOCK_PREFIXES.iter().any(|p| req.uri().path().starts_with(p));
+    if write {
+        let _g = WRITE_LOCK.lock().await;
+        return next.run(req).await;
+    }
+    next.run(req).await
+}
+
+/// 思わぬエラー(Python `_unexpected`)。記録番号を出し、記録に 1 行(error.server)。
+pub fn server_error(what: &str) -> Response {
+    // 文の頭に「種類: 」があれば(Python の例外の種類)、それを exc.type にする
+    let (kind, msg) = match what.split_once(": ") {
+        Some((k, m)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()) && k.ends_with("Error") => (k.to_string(), m.to_string()),
+        _ => ("RuntimeError".to_string(), what.to_string()),
+    };
+    server_error_typed(&kind, &msg)
+}
+
+pub fn server_error_typed(kind: &str, what: &str) -> Response {
+    let ctx = crate::trace::current_ctx().unwrap_or_default();
+    crate::logging::error_no_trace("app", &format!("思わぬエラー rid={} {} {}\n{what}", ctx.rid, ctx.method, ctx.path.split('?').next().unwrap_or("")));
+    crate::trace::event_exc("error.server", what, "ERROR", Some(json!({"sent": ctx.sent})), &[("st", json!(500))], kind);
+    let message = format!("思わぬエラーが起きました。記録番号 {} を管理者に伝えてください(設定 →「ログ」で中身を見られます)。", ctx.rid);
+    let mut body = error_json("server_error", &message);
+    body["rid"] = json!(ctx.rid);
+    let mut res = (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+    res.extensions_mut().insert(Recorded);
+    res
 }
 
 // ------------------------------------------------------------------
@@ -169,7 +333,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_known_route(path: &str) -> bool {
-    matches!(path, "/" | "/list" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown" | "/api/list/data") || path.starts_with("/static/")
+    matches!(path, "/" | "/list" | "/favicon.ico" | "/api/health" | "/api/alive" | "/api/shutdown") || path.starts_with("/static/") || path.starts_with("/api/list/")
 }
 
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -333,15 +497,27 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-async fn static_file(AxPath(path): AxPath<String>) -> Response {
+/// 静的ファイル(Flask の send_static_file と同じく ETag を付け、同じなら 304)。
+async fn static_file(AxPath(path): AxPath<String>, headers: HeaderMap) -> Response {
     if path.contains("..") {
         return not_found_response("/static/");
     }
     match STATIC_DIR.get_file(&path) {
         Some(f) => {
-            let mut res = Response::new(Body::from(f.contents()));
-            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&path)));
-            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            let data = f.contents();
+            // 中身から作る印(FNV-1a)。exe に埋め込んだので、入れ替えれば変わる
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in data {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let etag = format!("\"{}-{:016x}\"", data.len(), h);
+            let hit = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map_or(false, |v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+            let mut res = if hit { (StatusCode::NOT_MODIFIED, ()).into_response() } else { Response::new(Body::from(data)) };
+            if !hit {
+                res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&path)));
+            }
+            res.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
             res
         }
         None => not_found_response("/static/"),
@@ -385,16 +561,60 @@ async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn alive() -> Json<serde_json::Value> {
-    // 自動終了の見張りは R1 以降で Python と同じに(いまは受け取るだけ)
-    Json(json!({"ok": true, "watching": false}))
+fn body_json(headers: &HeaderMap, body: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !is_json_type(ct) {
+        return Default::default();
+    }
+    match serde_json::from_slice(body) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    }
 }
 
-async fn shutdown(State(st): State<Shared>) -> Json<serde_json::Value> {
-    crate::logging::info("app.routes.health", "停止要求を受け付けました (force=False)");
+fn truthy(v: Option<&serde_json::Value>) -> bool {
+    use serde_json::Value as V;
+    match v {
+        None | Some(V::Null) => false,
+        Some(V::Bool(b)) => *b,
+        Some(V::Number(n)) => n.as_f64() != Some(0.0),
+        Some(V::String(s)) => !s.is_empty(),
+        Some(V::Array(a)) => !a.is_empty(),
+        Some(V::Object(m)) => !m.is_empty(),
+    }
+}
+
+/// 心拍(Python `alive`)。leaving=閉じた / resumed=戻った / visible=false 裏に回った。画面の番号は本文の screen_id。
+async fn alive(headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::Value> {
+    let b = body_json(&headers, &body);
+    let Some(watch) = crate::idle::get() else { return Json(json!({"ok": true, "watching": false})) };
+    let screen = if truthy(b.get("screen_id")) { crate::pyval::str_of(&b["screen_id"]) } else { String::new() };
+    if truthy(b.get("leaving")) {
+        watch.leaving(&screen);
+    } else if truthy(b.get("resumed")) {
+        let gap = b.get("gap_ms").and_then(|v| match v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => crate::pyval::parse_float(s),
+            serde_json::Value::Bool(x) => Some(*x as i32 as f64),
+            _ => None,
+        }).filter(|f| !f.is_nan()).unwrap_or(0.0).max(0.0);
+        watch.resumed(&screen, gap / 1000.0, b.get("visible") != Some(&serde_json::Value::Bool(false)));
+    } else if b.get("visible") == Some(&serde_json::Value::Bool(false)) {
+        watch.hidden(&screen);
+    } else {
+        watch.beat(&screen, if truthy(b.get("visible")) { Some(true) } else { None }, false);
+    }
+    Json(json!({"ok": true, "watching": true}))
+}
+
+/// 安全な停止(Python `shutdown`)。長時間処理(R6)が無いので、いまは「処理中」は無い。
+async fn shutdown(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::Value> {
+    let force = truthy(body_json(&headers, &body).get("force"));
+    crate::logging::info("app.routes.health", &format!("停止要求を受け付けました (force={})", if force { "True" } else { "False" }));
+    crate::trace::event("app.stop", "終了の操作で終了します", "INFO", Some(json!({"force": force, "running": []})), &[]);
     let n = st.shutdown.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         n.notify_waiters();
         n.notify_one();
     });

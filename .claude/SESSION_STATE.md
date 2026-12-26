@@ -4,7 +4,7 @@
 > 進めたら更新する(作業目的・未完了・次にすることを最新に)。
 
 ## 作業目的
-**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0・R1 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 17 件)。次は R2(一覧で直す・足す・消す)。
+**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R2 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 21 件)。次は R3(かんたん設定・権限の画面・設定ファイル・接続先・配布設定)。
 以前から: DBビューア(VBA の汎用システムを Python Web に移植したもの)の改修と不具合修正。
 ブランチ `claude/practical-faraday-uaqid6` に push(PR は頼まれたときだけ)。最新は 0.47.0。
 
@@ -16,7 +16,7 @@
 - `/api/list/value` が無い行で空を返す件: 保留(利用者の判断待ち)
 
 ## 次にすること
-- Rust 移行 R2: 設計書の R2 の範囲(simple_table の書く側・/api/list の残り)を移し、差分試験を足す。FORMAT・VBADATE の SQL 関数は使う所(帳票・VBA 設定の一覧)を移すときに
+- Rust 移行 R3: かんたん設定・見えない文字(F7)、権限の画面(F8)、設定ファイル・接続先・配布設定(F9。起動時の配布設定の読み込みも)。/api/list/cell・value は R7。FORMAT・VBADATE は使う所を移すときに
 - 0.46.3 を入れてもらい、足して開く・状態を再確認が終わるか確かめてもらう。消えた設定は配布設定の読み込み直しか、選び直しで戻す
 
 ## 重要な決まり・決定
@@ -40,7 +40,7 @@
 - CI run 56 の画面の試験(かんたん設定)が Windows で落ちた → 起動 URL から入るようにして run 57 は通った(原因は確定していない)
 
 ## 完了(短く)
-- Rust R0 土台 / R1 DB 接続・一覧・権限(/api/list/data が全部の表で Python と同じ)
+- Rust R0 土台 / R1 DB 接続・一覧・権限 / R2 書く道・頭書き・記録(jsonl)・書く要求の 1 つずつ・自動終了(R0 の取りこぼし)
 - 0.46.3〜0.46.6 設定が消える・重い調べ・起動失敗の見せ方 / 0.47.0 「＋ 絞り込みを足す」
 - 0.38〜0.43 かんたん設定・見えない文字 / 0.44 PID の使い回し / 0.45 表を削除・接続先 / 0.46 構造点検の改善 1〜6 / 全体像のページ更新
 

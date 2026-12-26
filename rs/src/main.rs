@@ -4,18 +4,22 @@
 //!   3. ポートを選んで待ち受け → ロックを書く → ブラウザを開く(`--no-browser` なら URL を出すだけ)
 //!   4. `/api/shutdown` か Ctrl+C で終わる。終わるときに自分のロックを消す
 
+mod admin;
 mod app_config;
 mod auth;
 mod db;
 mod grid;
+mod idle;
 mod list;
 mod settings_file;
 mod setup;
 mod shared;
+mod trace;
 mod simple;
 mod vba;
 mod launch_guard;
 mod logging;
+mod pyval;
 mod paths;
 mod procinfo;
 mod user_settings;
@@ -54,6 +58,31 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let open = !args.iter().any(|a| a == "--no-browser");
     std::process::exit(run(open).await);
+}
+
+/// 記録の準備(Python `_start_records`): 拾う口を付け、古い記録を消し、起動を 1 行残す。
+fn start_records(state: &web::AppState, log_state: &logging::ApplyState) {
+    trace::set_version(&state.conf.version());
+    trace::set_log_dir_setting(&state.settings.get_str("log_dir"), &app_config::app_root());
+    trace::install_capture();
+    let keep = match state.settings.get("log_keep_days") {
+        None => 90,
+        Some(serde_json::Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Some(serde_json::Value::String(t)) => t.trim().parse().unwrap_or(0),
+        Some(serde_json::Value::Bool(b)) => b as i64,
+        Some(_) => 0,
+    };
+    let gone = trace::cleanup(keep);
+    let sh = shared::Shared::new(&state.settings, &state.conf);
+    let db = if sh.is_set() { sh.db_path().display().to_string() } else { String::new() };
+    trace::event(
+        "app.start",
+        &format!("起動しました(版 {})", state.conf.version()),
+        if log_state.problem.is_empty() { "INFO" } else { "WARN" },
+        Some(serde_json::json!({"app_root": app_config::app_root().display().to_string(), "db": db, "log_dir": log_state.dir,
+            "log_dir_problem": log_state.problem, "removed_old_logs": gone, "runtime": "rust", "mode": "main"})),
+        &[],
+    );
 }
 
 async fn run(open: bool) -> i32 {
@@ -115,12 +144,30 @@ async fn run(open: bool) -> i32 {
     let token = web::new_token();
     let notify = Arc::new(tokio::sync::Notify::new());
     let state = web::build_state(conf.clone(), token.clone(), port, settings, notify.clone());
+    start_records(&state, &log_state);
     let app = web::router(state.clone());
     let url = format!("http://{}:{port}/?t={token}", conf.host());
     logging::info("server", &format!("待ち受け開始: {url} (mode=main)"));
     guard.write_lock(port, &token);
 
-    // R0 は重い初期化が無いので、すぐ準備できた扱い(R1 以降で DB の確かめなどを足す)
+    // 重い初期化(Python `_initialize`)。配布設定の読み込みは R3、残った Excel・Word の片付けは R4 で移す
+    {
+        let sh = shared::Shared::new(&state.settings, &state.conf);
+        let path = sh.db_path();
+        let meta = if sh.is_set() && db::file_ok(&path) { std::fs::metadata(&path).ok() } else { None };
+        match meta {
+            Some(m) => logging::info("launcher", &format!("業務DB: {} ({} バイト)", path.display(), admin::thousands(m.len() as i64))),
+            None => logging::warn("launcher", &format!("業務DBが見つかりません: {}", if sh.is_set() { path.display().to_string() } else { String::new() })),
+        }
+    }
+    // 画面が居なくなったら終わる(停止は /api/shutdown と同じ道。処理中の判断は長時間処理を移す R6 で)
+    {
+        let n = notify.clone();
+        idle::install(Box::new(move || {
+            n.notify_waiters();
+            n.notify_one();
+        }), Box::new(|| false));
+    }
     state.ready.store(true, Ordering::SeqCst);
     *state.stage.lock().unwrap() = ("起動完了".into(), "done".into());
     logging::info("server", "準備状態: ready=True stage=起動完了");

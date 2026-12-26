@@ -44,7 +44,7 @@ def free_port() -> int:
 class _Server:
     """1 つの版を立てる。それぞれ自分だけのローカル領域・ログ・ポートを使う(設定と DB は同じ)。"""
 
-    def __init__(self, kind: str, root: Path, cfg: Path, port: int):
+    def __init__(self, kind: str, root: Path, cfg: Path, port: int, *, watch_idle: bool = False):
         self.kind = kind
         self.dir = root / kind
         app_json = self.dir / "app.json"
@@ -61,8 +61,8 @@ class _Server:
                    USERNAME="Xfa-Ngyinazawa", COMPUTERNAME="NLM-NGY-240638")
         if kind == "python":
             child = ("import sys; sys.path.insert(0, %r)\nimport start_app\n"
-                     "start_app._watch_for_idle = lambda srv: None\n"
-                     "sys.exit(start_app.main(['--no-browser']))") % str(ROOT)
+                     + ("" if watch_idle else "start_app._watch_for_idle = lambda srv: None\n")
+                     + "sys.exit(start_app.main(['--no-browser']))") % str(ROOT)
             cmd = [sys.executable, "-c", child]
         else:
             cmd = [str(rust_bin()), "--no-browser"]
@@ -127,6 +127,10 @@ class _Server:
         try:
             self.proc.kill()
             self.proc.wait(timeout=10)
+        except Exception:                                  # noqa: BLE001
+            pass
+        try:
+            self.proc.stdout.close()
         except Exception:                                  # noqa: BLE001
             pass
 
@@ -429,6 +433,252 @@ class RustParityR1ViewOnlyTest(_ParityBase):
         d = self.same_data({"table": "値いろいろ"})
         self.assertFalse(d["edit"]["allowed"])
         self.assertFalse(d["setup"]["can_add_column"])
+
+
+# ----------------------------------------------------------------------
+# R2: 書く(行を直す・足す・消す・列の見せ方・列の追加・表の削除)と、要求の前後(頭書き・記録)
+# Python と Rust にそれぞれ同じ中身の DB を渡し、同じ操作を送って、答え・DB の中身・記録を比べる
+# ----------------------------------------------------------------------
+EASY_W = dict(EASY, 隠す={"show": False, "input": "auto_upd_user"})
+_STAMP = re.compile(r"\d{8}_\d{6}")
+
+
+def _dump_db(path: Path) -> list:
+    import sqlite3
+    from contextlib import closing
+    out = []
+    with closing(sqlite3.connect(path)) as c:
+        for name, sql in c.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY rowid").fetchall():
+            if sql is None or name.startswith("sqlite_"):
+                continue
+            cols = [r[1] for r in c.execute(f'PRAGMA table_info("{name}")')]
+            sel = ", ".join(f'typeof("{x}"), "{x}"' for x in cols) or "1"
+            rows = c.execute(f'SELECT rowid, {sel} FROM "{name}" ORDER BY rowid').fetchall()
+            out.append((name, sql, rows))
+    return out
+
+
+class _TwinBase(unittest.TestCase):
+    RIGHTS: list[tuple] = []
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.servers, cls.dbs = {}, {}
+        try:
+            for kind in ("python", "rust"):
+                side = root / f"{kind}_side"
+                side.mkdir()
+                db = _make_db(side)
+                sf = side / "DBビューア設定.sqlite3"
+                _make_settings_file(sf, {(db, "値いろいろ"): EASY_W}, cls.RIGHTS)
+                cfg = side / "user_config.json"
+                cfg.write_text(json.dumps({"db_path": str(db), "settings_file": str(sf)}, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+                cls.dbs[kind] = db
+                cls.servers[kind] = _Server(kind, side, cfg, free_port())
+        except Exception:
+            for s in cls.servers.values():
+                s.stop()
+            cls._tmp.cleanup()
+            raise
+        cls.py, cls.rs = cls.servers["python"], cls.servers["rust"]
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in cls.servers.values():
+            s.stop()
+        cls._tmp.cleanup()
+
+    def _norm(self, srv, value):
+        text = json.dumps(value, ensure_ascii=False)
+        text = text.replace(json.dumps(str(srv.dir))[1:-1], "<dir>").replace(json.dumps(str(srv.dir.parent))[1:-1], "<side>")
+        text = _STAMP.sub("<stamp>", text)
+        v = json.loads(text)
+        if isinstance(v, dict):
+            if "db_mtime" in v:
+                v["db_mtime"] = "<mtime>" if v["db_mtime"] is not None else None
+            if "rid" in v:
+                v["rid"] = "<rid>"
+            err = v.get("error")
+            if isinstance(err, dict) and "記録番号" in str(err.get("message")):
+                err["message"] = re.sub(r"記録番号 \w+", "記録番号 <rid>", err["message"])
+        return v
+
+    def both(self, path, body, *, raw=None, headers=None):
+        """両方へ同じ要求を送り、状態と答えが同じことを確かめる。"""
+        out = []
+        for srv in (self.py, self.rs):
+            if raw is not None:
+                h = {"X-Tool-Token": srv.token, "Content-Type": "application/json", **(headers or {})}
+                req = urllib.request.Request(srv.base + path, data=raw, method="POST", headers=h)
+                try:
+                    with _LOCAL.open(req, timeout=20) as res:
+                        st, b = res.status, res.read()
+                except urllib.error.HTTPError as e:
+                    st, b = e.code, e.read()
+                out.append((st, self._norm(srv, json.loads(b.decode("utf-8")))))
+            else:
+                st, _, b = srv.get(path, method="POST", body=body, headers=headers)
+                out.append((st, self._norm(srv, b)))
+        self.assertEqual(out[0], out[1], f"{path} {body if raw is None else raw!r}")
+        return out[0]
+
+    def same_db(self):
+        a, b = _dump_db(self.dbs["python"]), _dump_db(self.dbs["rust"])
+        for (na, sa, ra), (nb, sb, rb) in zip(a, b):
+            self.assertEqual((na, sa), (nb, sb))
+            self.assertEqual(ra, rb, f"表 {na} の中身が違います")
+        self.assertEqual(len(a), len(b))
+
+    def records(self, srv):
+        recs = []
+        for f in sorted((srv.dir / "logs" / "dbviewer").glob("dbviewer_記録_*.jsonl")):
+            for line in f.read_text(encoding="utf-8").splitlines():
+                r = json.loads(line)
+                if r.get("ev") == "app.start":
+                    continue
+                for k in ("t", "rid", "ms"):
+                    r.pop(k, None)
+                if isinstance(r.get("data"), dict):
+                    r["data"].pop("where", None)
+                if isinstance(r.get("exc"), dict):
+                    r["exc"].pop("tb", None)               # トレースバックは Python にしか無い
+                recs.append(self._norm(srv, r))
+        return recs
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR2Test(_TwinBase):
+    T = "値いろいろ"
+
+    def test_1_headers(self):
+        for path, method, body in (("/list", "GET", None), ("/api/list/data", "POST", {}), ("/nothing", "GET", None),
+                                   ("/static/js/views/list.js?v=1", "GET", None), ("/static/js/views/list.js", "GET", None),
+                                   ("/api/health", "GET", None)):
+            got = []
+            for srv in (self.py, self.rs):
+                st, h, _ = srv.request(path, method=method, body=body)
+                self.assertRegex(h.get("x-request-id", ""), r"^[0-9a-f]{8}$", (srv.kind, path))
+                got.append((st, {k: h.get(k) for k in ("x-content-type-options", "x-frame-options", "referrer-policy",
+                                                        "cache-control", "pragma", "expires")}))
+            self.assertEqual(got[0], got[1], path)
+        # 静的ファイル: ETag で 2 度目は 304
+        for srv in (self.py, self.rs):
+            st, h, _ = srv.request("/static/js/views/list.js")
+            st2, _, _ = srv.request("/static/js/views/list.js", headers={"If-None-Match": h["etag"]})
+            self.assertEqual(st2, 304, srv.kind)
+
+    def test_2_writes_records_and_db(self):
+        T = self.T
+        self.both("/api/list/data", {"table": T})
+        sid = {"X-Screen-Id": "scr-1"}
+        steps = [
+            ("/api/list/form", {"table": T}), ("/api/list/form", {"table": T, "rowid": 2}),
+            ("/api/list/form", {"table": T, "rowid": "3"}), ("/api/list/form", {"table": T, "rowid": 999}),
+            ("/api/list/form", {"table": "作業標準管理", "rowid": 1}), ("/api/list/form", {"table": T, "rowid": "x"}),
+            ("/api/list/row-save", {"table": T, "rowid": 1, "values": {"名前": "ﾊﾝﾏｰ2"}, "seen": {"名前": "ﾊﾝﾏｰ"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 1, "values": {"名前": "x"}, "seen": {"名前": "ちがう"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 1, "values": {"名前": "ﾊﾝﾏｰ2"}, "seen": {"名前": "ﾊﾝﾏｰ2"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"番号": "１２", "済": "はい", "日付": "2026年3月4日"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"番号": "abc"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"日付": "2026/2/30"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"日付": "20260105"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"区分": "Z"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"区分": 3, "済": "?"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 2, "values": {"無い列": 1}}),
+            ("/api/list/row-save", {"table": T, "rowid": 3, "values": {"塊": "1,234", "数": "自動は無視"}, "seen": {"数": "x", "番号": 3}}),
+            ("/api/list/row-save", {"table": T, "rowid": 4, "values": {"番号": 1.5, "済": True}, "seen": {"番号": "4"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 0, "values": {"名前": "a"}}),
+            ("/api/list/row-save", {"table": T, "rowid": 5, "values": {"名前": "  "}}),
+            ("/api/list/row-add", {"table": T, "values": {"名前": "足した", "番号": "7", "済": "", "日付": "2026-12-25"}}),
+            ("/api/list/row-add", {"table": T, "values": {}}),
+            ("/api/list/row-add", {"table": T, "values": {"番号": "だめ"}}),
+            ("/api/list/row-delete", {"table": T, "rowid": 6, "seen": {"名前": "ちがう"}}),
+            ("/api/list/row-delete", {"table": T, "rowid": 6, "seen": {"名前": "1,234"}}),
+            ("/api/list/row-delete", {"table": T, "rowid": 6}),
+            ("/api/list/view", {"order": ["名前", "x", 3], "hidden": ["番号"], "widths": {"名前": "12", "済": 900}}),
+            ("/api/list/view", {"reset": 1}),
+            ("/api/list/add-column", {"name": "新しい列", "kind": "integer", "fill": "1,000"}),
+            ("/api/list/add-column", {"name": "新しい列"}), ("/api/list/add-column", {"name": " 空白"}),
+            ("/api/list/add-column", {"name": "a[b"}), ("/api/list/add-column", {"name": "x" * 65}),
+            ("/api/list/add-column", {"name": "数2", "kind": "number", "fill": "abc"}),
+            ("/api/list/add-column", {"name": "数3", "kind": "number", "fill": "2.5"}),
+            ("/api/list/add-column", {"name": "種類", "kind": "date"}), ("/api/list/add-column", {}),
+            ("/api/list/drop-table", {"confirm": "ちがう"}),
+        ]
+        for path, body in steps:
+            self.both(path, body, headers=sid)
+        self.both("/api/list/data", {"table": T})
+        self.same_db()
+        # 本体の表(全般設定のメインテーブル)は消せない。選んだ表は消せる
+        self.both("/api/list/data", {"table": "作業標準管理"})
+        self.both("/api/list/drop-table", {"confirm": "作業標準管理"})
+        self.both("/api/list/data", {"table": "空の表"})
+        self.both("/api/list/drop-table", {"confirm": "空の表"}, headers=sid)
+        self.both("/api/list/data", {})
+        self.same_db()
+        # 辞書でない送り物は Python では思わぬエラー(500)
+        self.both("/api/list/row-save", None, raw=b"[1]")
+        self.both("/api/list/view", None, raw=b"not json")
+        a, b = self.records(self.py), self.records(self.rs)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+        self.assertEqual(len(a), len(b))
+        self.assertTrue(any(r.get("ev") == "list.row_save" for r in a))
+        self.assertTrue(any(r.get("ev") == "request" and r.get("sid") == "scr-1" for r in a))
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityR2ViewOnlyTest(_TwinBase):
+    RIGHTS = [("だれか", "", "編集可", 1, "")]
+
+    def test_refused_without_level(self):
+        T = "値いろいろ"
+        self.both("/api/list/data", {"table": T})
+        for path, body in (("/api/list/row-save", {"table": T, "rowid": 1, "values": {"名前": "x"}}),
+                           ("/api/list/row-add", {"table": T, "values": {}}),
+                           ("/api/list/row-delete", {"table": T, "rowid": 1}),
+                           ("/api/list/form", {"table": T, "rowid": 1}),
+                           ("/api/list/add-column", {"name": "x"}), ("/api/list/drop-table", {"confirm": T})):
+            self.both(path, body)
+        self.same_db()
+
+
+@unittest.skipIf(rust_bin() is None, "Rust 版の実行ファイルが無い(cd rs && cargo build)")
+class RustParityIdleTest(unittest.TestCase):
+    """画面が閉じたら、猶予(8 秒)のあとで両方とも自分で終わる。ロックも片付ける。"""
+
+    def test_closes_after_screen_leaves(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            servers = {}
+            try:
+                for kind in ("python", "rust"):
+                    side = root / kind
+                    side.mkdir()
+                    cfg = side / "user_config.json"
+                    cfg.write_text("{}", encoding="utf-8")
+                    servers[kind] = _Server(kind, side, cfg, free_port(), watch_idle=True)
+                answers = {}
+                for kind, srv in servers.items():
+                    answers[kind] = [srv.get("/api/alive", method="POST", body=b)[2] for b in
+                                     ({"screen_id": "s1", "visible": True}, {"screen_id": "s1", "visible": False},
+                                      {"screen_id": "s1", "resumed": True, "gap_ms": "1500"}, {"screen_id": "s1", "leaving": True})]
+                self.assertEqual(answers["python"], answers["rust"])
+                self.assertEqual(answers["rust"][0], {"ok": True, "watching": True})
+                deadline = time.monotonic() + 40
+                while time.monotonic() < deadline and any(s.proc.poll() is None for s in servers.values()):
+                    time.sleep(0.5)
+                for kind, srv in servers.items():
+                    self.assertIsNotNone(srv.proc.poll(), f"{kind} が終わりませんでした")
+                    self.assertFalse(srv.lock.exists(), f"{kind} の main.lock が残っています")
+                    self.assertTrue(any("誰も見ていないので終了します(画面が閉じられました)" in l for l in srv.output), kind)
+            finally:
+                for s in servers.values():
+                    s.stop()
 
 if __name__ == "__main__":
     unittest.main()

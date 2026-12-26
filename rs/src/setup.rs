@@ -59,6 +59,8 @@ pub fn load_general(conn: &Connection) -> General {
 pub struct ConvRow {
     pub item: String,
     pub input_type: String,
+    pub ms_join: String,
+    pub add_ind: String,
 }
 
 pub struct Conv {
@@ -68,16 +70,35 @@ pub struct Conv {
 
 const CONV_NEED: [&str; 11] = [KEY_ITEM, ITEM_NAME, "文字色設定", "入力形式", "登録条件", "参照形式", "マスタ結合", "履歴", "表示", "追加表示", "ソート"];
 
-pub fn load_conv(conn: &Connection, table: &str) -> Conv {
-    let Ok((cols, rows)) = read_table(conn, table, "", "") else { return Conv { rows: vec![], format_ok: false } };
+/// Python `load_conv`。管理番号が数として読めない行があると Python は例外(思わぬエラー)になる → Err。
+pub fn load_conv_checked(conn: &Connection, table: &str) -> Result<Conv, String> {
+    let Ok((cols, rows)) = read_table(conn, table, "", "") else { return Ok(Conv { rows: vec![], format_ok: false }) };
     let fj = field_dic(&cols);
     let g = |r: &Vec<String>, n: &str| fj.get(n).map(|&i| r[i - 1].clone()).unwrap_or_default();
-    let out = rows.iter().map(|r| ConvRow { item: g(r, ITEM_NAME), input_type: g(r, "入力形式") }).collect();
-    Conv { rows: out, format_ok: CONV_NEED.iter().all(|n| fj.get(*n).copied().unwrap_or(0) != 0) }
+    let mut out = Vec::new();
+    for r in &rows {
+        let no = g(r, KEY_ITEM);
+        if !no.trim().is_empty() {
+            match crate::pyval::parse_float(&no) {
+                Some(f) if f.is_finite() => {}
+                Some(f) if f.is_nan() => return Err("ValueError: cannot convert float NaN to integer".into()),
+                Some(_) => return Err("OverflowError: cannot convert float infinity to integer".into()),
+                None => return Err(format!("ValueError: could not convert string to float: {}", crate::pyval::repr(&serde_json::Value::String(no.clone())))),
+            }
+        }
+        out.push(ConvRow { item: g(r, ITEM_NAME), input_type: g(r, "入力形式"), ms_join: g(r, "マスタ結合"), add_ind: g(r, "追加表示") });
+    }
+    Ok(Conv { rows: out, format_ok: CONV_NEED.iter().all(|n| fj.get(*n).copied().unwrap_or(0) != 0) })
+}
+
+pub fn load_conv(conn: &Connection, table: &str) -> Conv {
+    load_conv_checked(conn, table).unwrap_or(Conv { rows: vec![], format_ok: false })
 }
 
 pub struct Setup {
     pub general: General,
+    /// 本体の列ごとの `<表>_設定` の行(項目名で合わせた。無い列は空の行)。Python `setup.conv.rows`
+    pub conv_rows: Vec<ConvRow>,
     pub main_columns: Vec<String>,
     pub column_problems: Vec<String>,
     pub notices: Vec<String>,
@@ -162,21 +183,34 @@ pub fn exclusion_set(conn: &Connection, main: &str) -> Vec<String> {
     ex
 }
 
+/// 開けない理由。Setup は Python の SetupError(409)、Server は思わぬエラー(500)。
+pub enum SetupFail {
+    Setup(String),
+    Server(String),
+}
+
 pub fn load_setup(conn: &Connection, us: &UserSettings) -> Result<Setup, String> {
+    match load_setup_full(conn, us) {
+        Ok(s) => Ok(s),
+        Err(SetupFail::Setup(m)) | Err(SetupFail::Server(m)) => Err(m),
+    }
+}
+
+pub fn load_setup_full(conn: &Connection, us: &UserSettings) -> Result<Setup, SetupFail> {
     let has_general = table_exists(conn, SET_TABLE);
     let mut general = load_general(conn);
-    let (main, auto_main) = resolve_main(conn, us, &general)?;
+    let (main, auto_main) = resolve_main(conn, us, &general).map_err(SetupFail::Setup)?;
     general.configured_main = general.main_table.clone();
     general.main_table = main.clone();
     let main_columns = column_names(conn, &main);
     let conv_name = general.conv_table();
     let conv_exists = table_exists(conn, &conv_name);
-    let format_ok = if conv_exists {
-        let c = load_conv(conn, &conv_name);
-        if c.rows.is_empty() { false } else { c.format_ok }
-    } else {
-        true
-    };
+    let raw = if conv_exists { load_conv_checked(conn, &conv_name).map_err(SetupFail::Server)? } else { Conv { rows: vec![], format_ok: false } };
+    let format_ok = if conv_exists { if raw.rows.is_empty() { false } else { raw.format_ok } } else { true };
+    let conv_rows = main_columns
+        .iter()
+        .map(|c| raw.rows.iter().find(|r| &r.item == c).cloned().unwrap_or(ConvRow { item: c.clone(), ..Default::default() }))
+        .collect();
     let column_problems = if has_general { check_columns(conn, &exclusion_set(conn, &main), 2) } else { vec![] };
-    Ok(Setup { general, main_columns, column_problems, notices: vec![], auto_main, format_ok })
+    Ok(Setup { general, conv_rows, main_columns, column_problems, notices: vec![], auto_main, format_ok })
 }

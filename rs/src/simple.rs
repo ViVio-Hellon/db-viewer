@@ -307,3 +307,332 @@ mod tests {
         assert_eq!(vba_input("#NEWUSER#").0, AUTO_NEW);
     }
 }
+
+// ------------------------------------------------------------------
+// 書く(行は rowid で決める)。Python `simple_table.update / insert / delete / convert`
+// ------------------------------------------------------------------
+use crate::pyval::{int_from_float, text_or_empty, PyVal};
+use std::collections::HashMap;
+
+pub const MSG_CONFLICT: &str = "ほかの端末が先にこの行を変えていました。いまの値に置き換えたので、もう一度直してください。";
+pub const MSG_GONE: &str = "その行はもうありません(ほかの端末が消しました)。";
+
+const CHECK_TRUE: [&str; 15] = ["1", "-1", "true", "t", "yes", "y", "on", "はい", "有", "済", "✓", "✔", "○", "〇", "レ"];
+const CHECK_FALSE: [&str; 13] = ["0", "false", "f", "no", "n", "off", "いいえ", "無", "未", "×", "✗", "-", ""];
+
+pub struct WriteResult {
+    pub ok: bool,
+    pub message: String,
+    pub reason: String,
+    pub rowid: i64,
+    /// 思わぬエラー(Python では例外が上まで出て 500 になる)
+    pub server_error: Option<String>,
+}
+
+impl WriteResult {
+    fn new(ok: bool, message: &str, reason: &str, rowid: i64) -> Self {
+        WriteResult { ok, message: message.into(), reason: reason.into(), rowid, server_error: None }
+    }
+    fn server(msg: String) -> Self {
+        WriteResult { ok: false, message: String::new(), reason: String::new(), rowid: 0, server_error: Some(msg) }
+    }
+}
+
+fn number(text: &str) -> Option<f64> {
+    use unicode_normalization::UnicodeNormalization;
+    let t: String = text.nfkc().collect::<String>().replace(',', "");
+    let t = t.trim();
+    if t.is_empty() { None } else { crate::pyval::parse_float(t) }
+}
+
+/// チェックの値 → はい / いいえ。分からなければ None。
+pub fn check_value(text: &str) -> Option<bool> {
+    let mut t = crate::vba::norm_key(text);
+    if t.ends_with(".0") {
+        t.truncate(t.len() - 2);
+    }
+    if CHECK_TRUE.contains(&t.as_str()) {
+        return Some(true);
+    }
+    if CHECK_FALSE.contains(&t.as_str()) {
+        return Some(false);
+    }
+    None
+}
+
+fn date_re() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"^\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?\s*$").unwrap())
+}
+fn date8_re() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"^\s*(\d{4})(\d{2})(\d{2})\s*$").unwrap())
+}
+
+/// その列の日付の書き方。入っている値が 2026-10-15 ならそれ、ほかは 2026/10/15。
+pub fn date_format(conn: &Connection, table: &str, column: &str) -> &'static str {
+    let sql = format!("SELECT {c} FROM {t} WHERE {c} IS NOT NULL AND {c} <> '' LIMIT 1", c = q(column), t = q(table));
+    let first: Option<rusqlite::types::Value> = conn.query_row(&sql, [], |r| r.get(0)).ok();
+    match first {
+        Some(rusqlite::types::Value::Text(t)) if regex::Regex::new(r"^\d{4}-\d").unwrap().is_match(&t) => "-",
+        _ => "/",
+    }
+}
+
+fn decl_map(conn: &Connection, table: &str) -> HashMap<String, String> {
+    crate::db::decl_types(conn, table).into_iter().collect()
+}
+
+/// チェックの列に書く (はい, いいえ) の形。すでに入っている書き方に合わせる。
+pub fn check_style(conn: &Connection, table: &str, column: &str, decl: &str) -> (PyVal, PyVal) {
+    let sql = format!("SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL LIMIT 50", c = q(column), t = q(table));
+    let mut seen: Vec<String> = Vec::new();
+    if let Ok(mut st) = conn.prepare(&sql) {
+        if let Ok(rows) = st.query_map([], |r| r.get_ref(0).map(text_of)) {
+            seen.extend(rows.flatten());
+        }
+    }
+    let has = |x: &str| seen.iter().any(|s| s == x);
+    let styles: [(PyVal, PyVal); 8] = [
+        (PyVal::Int(-1), PyVal::Int(0)),
+        (PyVal::Int(1), PyVal::Int(0)),
+        (PyVal::Str("TRUE".into()), PyVal::Str("FALSE".into())),
+        (PyVal::Str("True".into()), PyVal::Str("False".into())),
+        (PyVal::Str("true".into()), PyVal::Str("false".into())),
+        (PyVal::Str("はい".into()), PyVal::Str("いいえ".into())),
+        (PyVal::Str("○".into()), PyVal::Str("×".into())),
+        (PyVal::Str("有".into()), PyVal::Str("無".into())),
+    ];
+    for (t, f) in styles {
+        let t_int = matches!(t, PyVal::Int(_));
+        if has(&t.text()) || (has(&f.text()) && !t_int) {
+            return (t, f);
+        }
+    }
+    if has("1") || has("0") {
+        return (PyVal::Int(1), PyVal::Int(0));
+    }
+    let numeric = ["INT", "REAL", "NUM", "DOUB", "FLOA", "BOOL"].iter().any(|k| decl.contains(k));
+    if numeric { (PyVal::Int(1), PyVal::Int(0)) } else { (PyVal::Str("TRUE".into()), PyVal::Str("FALSE".into())) }
+}
+
+fn is_num_decl(decl: &str) -> bool {
+    ["INT", "REAL", "NUM", "DOUB", "FLOA"].iter().any(|k| decl.contains(k))
+}
+
+/// 画面の値 → 書く値。(値, だめなら理由)。空は NULL(チェックは「いいえ」)。
+pub fn convert(value: &Value, s: &ColumnSetting, decl: &str, sep: &str, check: &(PyVal, PyVal)) -> (PyVal, String) {
+    let text = text_or_empty(value);
+    if s.input == "check" {
+        return match check_value(&text) {
+            None => (PyVal::None, format!("「{}」は はい / いいえ のどちらかにしてください({text})。", s.name)),
+            Some(true) => (check.0.clone(), String::new()),
+            Some(false) => (check.1.clone(), String::new()),
+        };
+    }
+    if crate::grid::py_strip(&text).is_empty() {
+        return (PyVal::None, String::new());
+    }
+    if s.input == "combo" && !s.options.is_empty() && !s.options.contains(&text) {
+        return (PyVal::None, format!("「{}」は決めた選択肢から選んでください({text})。", s.name));
+    }
+    if s.input == "spin" {
+        let Some(n) = number(&text) else { return (PyVal::None, format!("「{}」は数を入れてください。", s.name)) };
+        let int_ok = n.is_finite() && n.fract() == 0.0 && !s.step.contains('.');
+        return (if int_ok { int_from_float(n) } else { PyVal::Float(n) }, String::new());
+    }
+    if s.input == "calendar" {
+        let caps = date_re().captures(&text).or_else(|| date8_re().captures(&text));
+        let Some(m) = caps else { return (PyVal::None, format!("「{}」は日付(2026/10/15 の形)を入れてください。", s.name)) };
+        let n = |i: usize| crate::pyval::parse_int(&m[i]).unwrap_or(0) as i64;
+        let (y, mo, d) = (n(1), n(2), n(3));
+        let ok = y >= 1 && chrono::NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32).is_some() && (1..=12).contains(&mo) && d >= 1;
+        if !ok {
+            return (PyVal::None, format!("「{}」の日付がありません: {text}", s.name));
+        }
+        return (PyVal::Str(format!("{y:04}{sep}{mo:02}{sep}{d:02}")), String::new());
+    }
+    if is_num_decl(decl) {
+        if let Some(n) = number(&text) {
+            let int_ok = n.is_finite() && n.fract() == 0.0 && decl.contains("INT");
+            return (if int_ok { int_from_float(n) } else { PyVal::Float(n) }, String::new());
+        }
+    }
+    (PyVal::Str(text), String::new())
+}
+
+pub fn convert_row(conn: &Connection, sf: &SettingsFile, table: &str, values: &[(String, Value)]) -> (Vec<(String, PyVal)>, String) {
+    let settings = load(conn, sf, table);
+    let decl = decl_map(conn, table);
+    let mut out = Vec::new();
+    for (name, v) in values {
+        let Some(s) = settings.iter().find(|c| &c.name == name) else { return (vec![], format!("[{table}] に無い列です: {name}")) };
+        let d = decl.get(name).cloned().unwrap_or_default();
+        let sep = if s.input == "calendar" { date_format(conn, table, name) } else { "/" };
+        let check = if s.input == "check" { check_style(conn, table, name, &d) } else { (PyVal::Int(1), PyVal::Int(0)) };
+        let (val, problem) = convert(v, s, &d, sep, &check);
+        if !problem.is_empty() {
+            return (vec![], problem);
+        }
+        // 同じ名前が 2 度来たら後の値(Python の dict と同じ)
+        if let Some(slot) = out.iter_mut().find(|(n, _): &&mut (String, PyVal)| n == name) {
+            slot.1 = val;
+        } else {
+            out.push((name.clone(), val));
+        }
+    }
+    (out, String::new())
+}
+
+pub fn row_values(conn: &Connection, table: &str, rowid: i64, cols: &[String]) -> Option<Vec<String>> {
+    let sel = if cols.is_empty() { "NULL".to_string() } else { cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ") };
+    let n = if cols.is_empty() { 1 } else { cols.len() };
+    conn.query_row(&format!("SELECT {sel} FROM {} WHERE rowid = ?", q(table)), [rowid], |r| {
+        let mut v: Vec<String> = (0..n).map(|i| r.get_ref(i).map(text_of)).collect::<rusqlite::Result<_>>()?;
+        v.push(rowid.to_string());
+        Ok(v)
+    })
+    .ok()
+}
+
+fn current(conn: &Connection, table: &str, rowid: i64) -> Option<Vec<(String, String)>> {
+    let mut st = conn.prepare(&format!("SELECT * FROM {} WHERE rowid = ?", q(table))).ok()?;
+    let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+    st.query_row([rowid], |r| (0..cols.len()).map(|i| Ok((cols[i].clone(), r.get_ref(i).map(text_of)?))).collect::<rusqlite::Result<Vec<_>>>()).ok()
+}
+
+fn now_get<'a>(now: &'a [(String, String)], name: &str) -> Option<&'a String> {
+    // Python の dict(同じ名前の列は後のもの)
+    now.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+fn write(conn: &Connection, sql: &str, args: Vec<rusqlite::types::Value>) -> rusqlite::Result<i64> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match conn.execute(sql, rusqlite::params_from_iter(args)) {
+        Ok(_) => {
+            let id = conn.last_insert_rowid();
+            conn.execute_batch("COMMIT").map(|_| id).map_err(|e| {
+                let _ = conn.execute_batch("ROLLBACK");
+                e
+            })
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn sql_err(e: &rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::SqliteFailure(f, Some(m)) => {
+            let _ = f;
+            m.clone()
+        }
+        rusqlite::Error::SqliteFailure(f, None) => f.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn auto_columns(conn: &Connection, sf: &SettingsFile, table: &str) -> Vec<(String, String)> {
+    load(conn, sf, table).into_iter().filter(|c| c.input == AUTO_NEW || c.input == AUTO_UPD).map(|c| (c.name, c.input)).collect()
+}
+
+fn to_sql_all(vals: &[(String, PyVal)]) -> Result<Vec<rusqlite::types::Value>, String> {
+    vals.iter().map(|(_, v)| v.to_sql()).collect()
+}
+
+pub fn update(conn: &Connection, sf: &SettingsFile, table: &str, rowid: i64, values: &[(String, Value)], seen: &[(String, Value)], user: &str) -> WriteResult {
+    let auto = auto_columns(conn, sf, table);
+    let is_auto = |k: &str| auto.iter().any(|(n, _)| n == k);
+    let values: Vec<(String, Value)> = values.iter().filter(|(k, _)| !is_auto(k)).cloned().collect();
+    let seen: Vec<(String, Value)> = seen.iter().filter(|(k, _)| !is_auto(k)).cloned().collect();
+    let Some(now) = current(conn, table, rowid) else { return WriteResult::new(false, MSG_GONE, "gone", 0) };
+    for (name, v) in &seen {
+        if let Some(cur) = now_get(&now, name) {
+            if *cur != text_or_empty(v) {
+                return WriteResult::new(false, MSG_CONFLICT, "conflict", rowid);
+            }
+        }
+    }
+    let (conv, problem) = convert_row(conn, sf, table, &values);
+    if !problem.is_empty() {
+        return WriteResult::new(false, &problem, "bad_value", rowid);
+    }
+    let empty = String::new();
+    let mut changed: Vec<(String, PyVal)> = conv.into_iter().filter(|(k, v)| v.text() != *now_get(&now, k).unwrap_or(&empty)).collect();
+    if changed.is_empty() {
+        return WriteResult::new(true, "変わっていません。", "unchanged", rowid);
+    }
+    if !user.is_empty() {
+        for (k, kind) in &auto {
+            if kind == AUTO_UPD {
+                if let Some(slot) = changed.iter_mut().find(|(n, _)| n == k) {
+                    slot.1 = PyVal::Str(user.into());
+                } else {
+                    changed.push((k.clone(), PyVal::Str(user.into())));
+                }
+            }
+        }
+    }
+    let sets = changed.iter().map(|(k, _)| format!("{} = ?", q(k))).collect::<Vec<_>>().join(", ");
+    let mut args = match to_sql_all(&changed) {
+        Ok(a) => a,
+        Err(e) => return WriteResult::server(e),
+    };
+    args.push(rusqlite::types::Value::Integer(rowid));
+    if let Err(e) = write(conn, &format!("UPDATE {} SET {sets} WHERE rowid = ?", q(table)), args) {
+        return WriteResult::new(false, &format!("書けませんでした: {}", sql_err(&e)), "failed", rowid);
+    }
+    WriteResult::new(true, "保存しました。", "", rowid)
+}
+
+pub fn insert(conn: &Connection, sf: &SettingsFile, table: &str, values: &[(String, Value)], user: &str) -> WriteResult {
+    let auto = auto_columns(conn, sf, table);
+    let vals: Vec<(String, Value)> = values.iter().filter(|(k, _)| !auto.iter().any(|(n, _)| n == k)).cloned().collect();
+    let (conv, problem) = convert_row(conn, sf, table, &vals);
+    if !problem.is_empty() {
+        return WriteResult::new(false, &problem, "bad_value", 0);
+    }
+    let mut conv: Vec<(String, PyVal)> = conv.into_iter().filter(|(_, v)| *v != PyVal::None).collect();
+    if !user.is_empty() {
+        for (k, _) in &auto {
+            if let Some(slot) = conv.iter_mut().find(|(n, _)| n == k) {
+                slot.1 = PyVal::Str(user.into());
+            } else {
+                conv.push((k.clone(), PyVal::Str(user.into())));
+            }
+        }
+    }
+    let r = if conv.is_empty() {
+        write(conn, &format!("INSERT INTO {} DEFAULT VALUES", q(table)), vec![])
+    } else {
+        let args = match to_sql_all(&conv) {
+            Ok(a) => a,
+            Err(e) => return WriteResult::server(e),
+        };
+        let cols = conv.iter().map(|(k, _)| q(k)).collect::<Vec<_>>().join(", ");
+        let marks = conv.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        write(conn, &format!("INSERT INTO {} ({cols}) VALUES ({marks})", q(table)), args)
+    };
+    match r {
+        Ok(id) => WriteResult::new(true, "行を足しました。", "", id),
+        Err(e) => WriteResult::new(false, &format!("足せませんでした: {}", sql_err(&e)), "failed", 0),
+    }
+}
+
+pub fn delete(conn: &Connection, table: &str, rowid: i64, seen: &[(String, Value)]) -> WriteResult {
+    let Some(now) = current(conn, table, rowid) else { return WriteResult::new(false, MSG_GONE, "gone", 0) };
+    for (name, v) in seen {
+        if let Some(cur) = now_get(&now, name) {
+            if *cur != text_or_empty(v) {
+                return WriteResult::new(false, MSG_CONFLICT, "conflict", rowid);
+            }
+        }
+    }
+    if let Err(e) = write(conn, &format!("DELETE FROM {} WHERE rowid = ?", q(table)), vec![rusqlite::types::Value::Integer(rowid)]) {
+        return WriteResult::new(false, &format!("消せませんでした: {}", sql_err(&e)), "failed", rowid);
+    }
+    WriteResult::new(true, "削除しました。", "", rowid)
+}
+
