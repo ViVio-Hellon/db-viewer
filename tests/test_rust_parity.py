@@ -1318,7 +1318,8 @@ class RustParityR4bTest(_TwinBase):
                 if n == "大きい.xlsm":
                     self.assertIn("2,000 行 × 100 列まで", got[4])
         a, b = self.records(self.py), self.records(self.rs)
-        self.assertGreater(len(a), 5)
+        # 表.xlsx・大きい.xlsm・文書.docx の 3 つはどの PC でも出せる(Windows では残りが待つ画面になり、記録は残さない)
+        self.assertGreaterEqual(len([r for r in a if r.get("ev") == "file.preview"]), 3)
         for x, y in zip(a, b):
             self.assertEqual(x, y)
         self.assertEqual(len(a), len(b))
