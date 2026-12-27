@@ -51,9 +51,12 @@ jobs:
       # (tests/test_rust_parity.py)が Python 版と並べて比べる
       - name: Rust 版の試験と組み立て
         working-directory: rs
+        # pwsh は cargo の失敗で止まらないので、1 つずつ終了コードを見る(R8 まで落ちても通っていた)
         run: |
           cargo test -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Python の試験
         env:

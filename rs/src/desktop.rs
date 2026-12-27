@@ -16,6 +16,7 @@ pub struct Core {
     rt: tokio::runtime::Runtime,
     router: axum::Router,
     notify: Arc<tokio::sync::Notify>,
+    token: String,
     _lock: Option<std::fs::File>,
 }
 
@@ -46,7 +47,8 @@ pub fn start() -> Start {
     control::begin("desktop");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("dbviewer-desktop").build().expect("tokio");
     let notify = Arc::new(tokio::sync::Notify::new());
-    let state = web::build_state(base.conf.clone(), web::new_token(), 0, base.settings, notify.clone());
+    let token = web::new_token();
+    let state = web::build_state(base.conf.clone(), token.clone(), 0, base.settings, notify.clone());
     let router = {
         let _g = rt.enter();
         web::router(state.clone())
@@ -59,7 +61,7 @@ pub fn start() -> Start {
     state.ready.store(true, Ordering::SeqCst);
     *state.stage.lock().unwrap() = ("起動完了".into(), "done".into());
     logging::info("server", "準備状態: ready=True stage=起動完了(デスクトップ版。ポートは開きません)");
-    Start::Go(Core { rt, router, notify, _lock: lock })
+    Start::Go(Core { rt, router, notify, token, _lock: lock })
 }
 
 pub struct Reply {
@@ -91,6 +93,11 @@ impl Core {
             let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.map(|b| b.to_vec()).unwrap_or_default();
             Reply { status, headers, body }
         })
+    }
+
+    /// 外枠が自分で本体を呼ぶとき(× の確かめ)の合言葉。画面と同じもの
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// 画面の「終了」(/api/shutdown)で終わるとき

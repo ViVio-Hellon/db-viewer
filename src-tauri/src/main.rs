@@ -164,7 +164,12 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 /// (Access の変換など実行中の処理・保存していない変更があれば訊く)。
 fn confirm_close(app: AppHandle, core: Arc<desktop::Core>) {
     thread::spawn(move || {
-        let json = vec![("Content-Type".to_string(), "application/json".to_string()), ("Host".to_string(), "app.localhost".to_string())];
+        // /api/shutdown は合言葉が要る(画面と同じ合言葉を付ける。無いと 401 で、確かめを通らずに閉じていた)
+        let json = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Host".to_string(), "app.localhost".to_string()),
+            ("X-Tool-Token".to_string(), core.token().to_string()),
+        ];
         let ask = core.handle("POST", "/api/shutdown", &json, b"{}".to_vec());
         if ask.status == 409 {
             let message = serde_json::from_slice::<serde_json::Value>(&ask.body)

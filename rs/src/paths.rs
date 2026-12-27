@@ -111,7 +111,8 @@ mod tests {
     fn resolve_keeps_missing_tail() {
         let d = std::env::temp_dir();
         let got = py_resolve(&d.join("無い").join("..").join("無い2").join("c"));
-        assert_eq!(got, std::fs::canonicalize(&d).unwrap().join("無い2").join("c"));
+        // py_resolve は Windows の \\?\ を外す(Python の Path.resolve と同じ)。比べる側も外す
+        assert_eq!(got, strip_verbatim(std::fs::canonicalize(&d).unwrap()).join("無い2").join("c"));
     }
 
     #[test]
