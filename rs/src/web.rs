@@ -177,6 +177,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/list/row-add", post(crate::list::api_row_add))
         .route("/api/list/row-delete", post(crate::list::api_row_delete))
         .route("/api/list/view", post(crate::list::api_view))
+        .route("/api/list/detail", get(list_detail_get).post(list_detail_set))
         .route("/api/list/add-column", post(crate::list::api_add_column))
         .route("/api/list/drop-table", post(crate::list::api_drop_table))
         .route("/login", get(crate::access::login_page))
@@ -232,7 +233,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/list/cell", post(crate::record::api_cell))
         .route("/api/list/value", post(crate::record::api_value))
         .route("/api/fs/list", get(crate::settings_page::api_fs_list))
-        .route("/api/file/preview", get(crate::files::api_preview))
+        .route("/api/file/preview", get(crate::files::api_preview).layer(axum::middleware::from_fn(keep_alive_page)))
         .route("/api/file/check", post(crate::files::api_check))
         .route("/api/file/open", post(crate::files::api_open))
         .route("/api/easy/try-place", post(crate::files::api_try_place))
@@ -241,7 +242,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/export/open", post(crate::export::api_open))
         .route("/api/print", post(crate::printing::api_print))
         .route("/api/report/run", post(crate::reports::api_run))
-        .route("/report/preview", get(crate::printing::page_preview))
+        .route("/report/preview", get(crate::printing::page_preview).layer(axum::middleware::from_fn(keep_alive_page)))
         .route("/api/dist/state", get(crate::settings_page::api_dist_state))
         .route("/api/dist/export", post(crate::settings_page::api_dist_export))
         .route("/api/dist/reapply", post(crate::settings_page::api_dist_reapply))
@@ -486,11 +487,30 @@ fn is_known_route(path: &str) -> bool {
         || matches!(path, "/api/export" | "/api/export/settings" | "/api/export/open" | "/api/print" | "/report/preview" | "/api/report/run")
 }
 
+/// デスクトップ版の窓から来た要求の印(`desktop::Core::handle` だけが付ける。TCP からは付かない)
+#[derive(Clone, Copy, Debug)]
+pub struct Bridged;
+
+/// デスクトップ版の窓の宛先(Python `BRIDGE_HOSTS` と同じ)。Windows(WebView2)は http://app.localhost、ほかは app://localhost
+pub const BRIDGE_HOSTS: [&str; 2] = ["app.localhost", "localhost"];
+
 async fn security(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let headers = req.headers().clone();
     let path = req.uri().path().to_string();
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").split(':').next().unwrap_or("").to_string();
-    if host != "127.0.0.1" && host != "localhost" {
+    let bridged = req.extensions().get::<Bridged>().is_some();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| if bridged { req.uri().host().map(str::to_string) } else { None })
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    // 窓からの要求は TCP を通らないのでリバインディングの心配は無いが、知らない宛先は断る
+    let host_ok = host == "127.0.0.1" || host == "localhost" || (bridged && (BRIDGE_HOSTS.contains(&host.as_str()) || host.is_empty()));
+    if !host_ok {
         crate::logging::warn("app", &format!("Host不一致で拒否: {host}"));
         return (StatusCode::BAD_REQUEST, Json(error_json("bad_host", "このアドレスからは利用できません"))).into_response();
     }
@@ -747,8 +767,20 @@ fn truthy(v: Option<&serde_json::Value>) -> bool {
 /// 心拍(Python `alive`)。leaving=閉じた / resumed=戻った / visible=false 裏に回った。画面の番号は本文の screen_id。
 async fn alive(headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::Value> {
     let b = body_json(&headers, &body);
-    let Some(watch) = crate::idle::get() else { return Json(json!({"ok": true, "watching": false})) };
     let screen = if truthy(b.get("screen_id")) { crate::pyval::str_of(&b["screen_id"]) } else { String::new() };
+    // 連携契約 v1: 画面ごとの「保存していない変更」・表か裏か・閉じた(--stop・× の確かめで使う)
+    {
+        let dirty = match b.get("dirty") {
+            Some(serde_json::Value::Bool(d)) => Some(*d),
+            _ => None,
+        };
+        let visible = match b.get("visible") {
+            Some(serde_json::Value::Bool(v)) => Some(*v),
+            _ => None,
+        };
+        crate::control::client_report(&screen, dirty, visible, truthy(b.get("leaving")));
+    }
+    let Some(watch) = crate::idle::get() else { return Json(json!({"ok": true, "watching": false})) };
     if truthy(b.get("leaving")) {
         watch.leaving(&screen);
     } else if truthy(b.get("resumed")) {
@@ -767,6 +799,66 @@ async fn alive(headers: HeaderMap, body: axum::body::Bytes) -> Json<serde_json::
     Json(json!({"ok": true, "watching": true}))
 }
 
+/// 印刷・プレビューの窓(別のタブ)も心拍を送る。**その窓が開いているあいだは終わらない**ように
+/// (一覧のタブを先に閉じても、印刷の途中で止まらない)。最後の合図が裏なら 12 時間まで待つのも同じ。
+/// 窓が閉じたら sendBeacon で知らせる。差分試験は印のあいだを取り除いて Python 版と比べる。
+pub const KEEP_ALIVE_SCRIPT: &str = concat!(
+    "<!--dbviewer:keepalive--><script>(function(){var id='pv-'+Math.random().toString(36).slice(2);",
+    "function vis(){return document.visibilityState==='visible';}",
+    "function s(b){var p=JSON.stringify(Object.assign({screen_id:id,visible:vis(),dirty:false},b||{}));",
+    "if(b&&(b.leaving||b.visible===false)&&navigator.sendBeacon){navigator.sendBeacon('/api/alive',new Blob([p],{type:'application/json'}));return;}",
+    "fetch('/api/alive',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:p}).then(function(r){return r.text();}).catch(function(){});}",
+    "s();setInterval(function(){s();},20000);",
+    "document.addEventListener('visibilitychange',function(){s(vis()?{resumed:true}:{visible:false});});",
+    "addEventListener('pagehide',function(e){s(e.persisted?{visible:false}:{leaving:true});});",
+    "})();</script><!--/dbviewer:keepalive-->"
+);
+
+async fn keep_alive_page(req: Request, next: Next) -> Response {
+    let res = next.run(req).await;
+    let html = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map_or(false, |t| t.starts_with("text/html"));
+    if !html || !res.status().is_success() {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response();
+    };
+    // 文字コードは触らない(バイトのまま、最後の </body> の前に差し込む)
+    let at = bytes.windows(7).rposition(|w| w.eq_ignore_ascii_case(b"</body>")).unwrap_or(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len() + KEEP_ALIVE_SCRIPT.len());
+    out.extend_from_slice(&bytes[..at]);
+    out.extend_from_slice(KEEP_ALIVE_SCRIPT.as_bytes());
+    out.extend_from_slice(&bytes[at..]);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(out))
+}
+
+/// 一覧の詳細欄を出すか(R9。前は画面の localStorage `dbviewer.list.detail`。ブラウザ版はポートが毎回
+/// 変わり localStorage が残らないので、user_config の `list_detail` に置く)。まだ決めていなければ null
+async fn list_detail_get(State(st): State<Shared>) -> Json<serde_json::Value> {
+    let v = match st.settings.get(LIST_DETAIL_KEY) {
+        Some(serde_json::Value::Bool(b)) => json!(b),
+        _ => serde_json::Value::Null,
+    };
+    Json(json!({"detail": v}))
+}
+
+pub const LIST_DETAIL_KEY: &str = "list_detail";
+
+async fn list_detail_set(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let b = body_json(&headers, &body);
+    let Some(serde_json::Value::Bool(on)) = b.get("detail").cloned() else {
+        return (StatusCode::BAD_REQUEST, Json(error_json("bad_input", "detail は true か false です"))).into_response();
+    };
+    let st2 = st.clone();
+    let ok = tokio::task::spawn_blocking(move || st2.settings.save(LIST_DETAIL_KEY, json!(on))).await.unwrap_or(false);
+    if !ok {
+        return (StatusCode::CONFLICT, Json(error_json("write", "設定を書けませんでした"))).into_response();
+    }
+    Json(json!({"ok": true, "detail": on})).into_response()
+}
+
 /// 安全な停止(Python `shutdown`)。
 async fn shutdown(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let force = truthy(body_json(&headers, &body).get("force"));
@@ -775,6 +867,11 @@ async fn shutdown(State(st): State<Shared>, headers: HeaderMap, body: axum::body
     if !running.is_empty() && !force {
         return (StatusCode::CONFLICT, Json(json!({"stopped": false, "reason": "busy", "running": running,
             "message": "実行中の処理があります。中断して終了しますか?"}))).into_response();
+    }
+    // 保存していない変更のある画面(連携契約 v1。Python 版には無い)
+    if crate::control::unsaved() && !force {
+        return (StatusCode::CONFLICT, Json(json!({"stopped": false, "reason": "unsaved", "running": [],
+            "message": "保存していない変更があります。捨てて終了しますか?"}))).into_response();
     }
     crate::logging::info("app.routes.health", &format!("停止要求を受け付けました (force={})", if force { "True" } else { "False" }));
     let busy = !running.is_empty();
@@ -802,6 +899,23 @@ mod tests {
         assert!(html.contains("token: \"tok-EN_123\""));
         assert!(html.contains("<title>DBビューア — 起動中</title>"));
         assert!(html.contains("href=\"/list\""));
+    }
+
+    #[tokio::test]
+    async fn preview_pages_get_the_heartbeat_but_other_responses_do_not() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/h", get(|| async { Html("<html><body><p>x</p></body></html>") }).layer(axum::middleware::from_fn(keep_alive_page)))
+            .route("/j", get(|| async { Json(json!({"a": 1})) }).layer(axum::middleware::from_fn(keep_alive_page)))
+            .route("/b", get(|| async { (StatusCode::NOT_FOUND, Html("<body>no</body>")) }).layer(axum::middleware::from_fn(keep_alive_page)));
+        let body = |r: Response| async move { String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap() };
+        let h = body(app.clone().oneshot(Request::get("/h").body(axum::body::Body::empty()).unwrap()).await.unwrap()).await;
+        assert!(h.contains("<!--dbviewer:keepalive-->") && h.ends_with("<!--/dbviewer:keepalive--></body></html>"), "{h}");
+        assert!(h.contains("/api/alive") && h.contains("visibilityState") && h.contains("sendBeacon"));
+        let j = body(app.clone().oneshot(Request::get("/j").body(axum::body::Body::empty()).unwrap()).await.unwrap()).await;
+        assert_eq!(j, r#"{"a":1}"#);
+        let b = body(app.oneshot(Request::get("/b").body(axum::body::Body::empty()).unwrap()).await.unwrap()).await;
+        assert!(!b.contains("keepalive"));
     }
 
     #[test]

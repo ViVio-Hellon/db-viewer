@@ -1,40 +1,39 @@
-//! DBビューア デスクトップ版の外枠(python-web-tools の外枠と同じ作り)
+//! DBビューア(exe は 1 つ。業務の処理は Rust の本体 `rs/`(dbviewer)。Python は使わない)
 //!
-//! 【役割の分け方】(各言語が得意なことをする)
+//! ```text
+//! DBViewer.exe                         デスクトップ版: 窓(WebView) ──app://localhost/…──▶ dbviewer の振り分け
+//!                                      ポートを開かない。2つ目の exe は開かず、開いている窓を前に出す
+//! DBViewer.exe --browser               ブラウザ版: 127.0.0.1 のポート 0 で待ち受けてブラウザで開く
+//! DBViewer.exe --status [--text]       状態(連携契約 v1 §5)。0 = 使える / 2 = 準備中 / 1 = 動いていない
+//! DBViewer.exe --stop [--force]        停止(§6)。0 = 止めた / 3 = 処理中・未保存なので止めなかった / 1 = 失敗
+//! … --launcher-protocol 1              ランチャー管理下(§2・§3)。標準出力に通知(JSON Lines)を書き、窓・ブラウザを自分で出さない
+//! DBViewer.exe import-accdb <元> <先>  保守用
+//! ```
 //!
-//! - **Rust(ここ)**: 窓・Python の起動と監視・多重起動の防止・終了の確認・
-//!   帳票の窓・外のサイトを既定のブラウザで開く・ブラウザ版が動いていたら理由を出して止まる
-//! - **Python(`bridge.py` 以下)**: 業務(VBA と同じ判定・SQL・採番・履歴・帳票)・画面の組み立て
-//! - **JS(`app/static/js`)**: 画面の操作
-//! - **VBScript**: Access(.accdb)を読む(cscript → ADODB → ACE)・ショートカットを作る
-//!
-//! 【ポートを使わない】
-//! 画面(WebView)は独自の宛先 `app://localhost/`(Windows では
-//! `http://app.localhost/`)を読む。その要求をここで受けて、Python の標準入力へ
-//! 渡す(`bridge.rs`)。ブラウザ版のように 127.0.0.1 で待ち受けないので、
-//! ポートの取り合い・プロキシ・セキュリティ製品に左右されない。
+//! - **同時に動かさない**: デスクトップ版・ブラウザ版・Python 版(R10 まで残す)は同時起動の錠で 1 つだけ
+//! - 画面(HTML/CSS/JS)は `app/` を本体に埋め込んだもの
+//! - **閉じるとき**: 実行中の処理・保存していない変更があれば訊く(画面の「終了」と同じ確かめ)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod bridge;
 mod pages;
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use dbviewer::{control, desktop};
 use tauri::http::{Request, Response};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 
-use bridge::{Bridge, Failure, Phase};
-
-/// 画面の宛先の名前。Python 側の `app_config.BRIDGE_HOSTS` と揃える
+/// 画面の宛先の名前。本体の `web::BRIDGE_HOSTS`(Python 版の `app_config.BRIDGE_HOSTS`)と揃える
 const SCHEME: &str = "app";
 const TITLE: &str = "DBビューア";
+/// 別のモード(ブラウザ版・Python 版)が動いていて止まるときの符号(Python 版 start_app.CODE_OTHER_RUNNING と同じ)
+const CODE_OTHER_RUNNING: &str = "other_running";
 
 /// 画面の宛先の頭。Windows(WebView2)は `http://<名前>.localhost`、ほかは `<名前>://localhost`
 fn origin() -> String {
@@ -53,75 +52,30 @@ fn is_app_url(url: &tauri::Url) -> bool {
     url.as_str().starts_with(&origin())
 }
 
-/// アプリ一式のフォルダ(`bridge.py` がある所)。
-///
-/// 配るときは exe をフォルダの直下に置く。開発中は `src-tauri/target/...` から
-/// 動くので、上へたどって探す。`DBVIEWER_ROOT` で指定もできる。
-fn app_root() -> PathBuf {
-    if let Ok(root) = std::env::var("DBVIEWER_ROOT") {
-        if !root.trim().is_empty() {
-            return PathBuf::from(root);
-        }
+/// 標準出力がどこにもつながっていないか(GUI の exe をコンソールから素で起こしたとき)。
+/// パイプ・ファイルにつながっているとき(ランチャー・bat の取り込み)は、それをそのまま使う
+#[cfg(windows)]
+fn stdout_missing() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut std::ffi::c_void;
     }
-    let exe = std::env::current_exe().unwrap_or_default();
-    let mut dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    let start = dir.clone();
-    for _ in 0..5 {
-        if dir.join("bridge.py").is_file() {
-            return dir;
-        }
-        match dir.parent() {
-            Some(parent) => dir = parent.to_path_buf(),
-            None => break,
-        }
-    }
-    start
+    let h = unsafe { GetStdHandle(-11i32 as u32) }; // STD_OUTPUT_HANDLE
+    h.is_null() || h as isize == -1
 }
 
-/// 起動できないときに案内するログの場所(Python が答えられないとき用)
-fn log_hint(root: &Path) -> String {
-    local_root(root).join("logs").display().to_string()
-}
-
-/// この端末のローカル領域(Python の `app_config.local_root()` と同じ決め方)
-fn local_root(root: &Path) -> PathBuf {
-    if let Ok(dir) = std::env::var("DBVIEWER_LOCAL_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir.trim());
+/// コンソールから起こされたとき(--status・--stop・--browser を手で)は、そのコンソールへ書けるようにする。
+/// 標準出力がパイプのとき(ランチャーが読むとき)は付け替えない
+fn attach_console() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
         }
-    }
-    let name = std::fs::read_to_string(root.join("config").join("app.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|conf| conf.get("local_dir_name").and_then(|v| v.as_str()).map(str::to_string))
-        .unwrap_or_else(|| "DBViewer".into());
-    if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(base).join(name);
-    }
-    if let Ok(base) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(base).join(name);
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local").join("share").join(name)
-}
-
-/// **2つ目を起動させない**ための錠(OS のファイルロック)。取れたら握ったまま返す。
-///
-/// 多重起動の防止は `tauri-plugin-single-instance` がするが、その仕組みは OS ごとに
-/// 違い(Linux は D-Bus)、使えない環境では黙って素通しになる(試験の環境で実際に
-/// 2つ起動した)。同じ DB に2つの Python が書きに行かないよう、ここでも止める。
-/// 錠はプロセスが終われば OS が外すので、落ちても残らない。
-fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
-    let dir = local_root(root).join("runtime");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("desktop.lock"))
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => None,
+        if stdout_missing() {
+            AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
+        }
     }
 }
 
@@ -134,40 +88,12 @@ fn html(status: u16, body: String) -> Response<Vec<u8>> {
         .unwrap()
 }
 
-fn json_error(status: u16, code: &str, message: &str) -> Response<Vec<u8>> {
-    let body = serde_json::json!({"error": {"code": code, "message": message}});
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&body).unwrap())
-        .unwrap()
-}
-
-/// 画面からの要求1件を Python へ渡す。
-fn handle(bridge: &Bridge, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+/// 画面からの要求1件を本体へ渡す。
+fn handle(core: &desktop::Core, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let uri = request.uri().clone();
     let path = uri.path().to_string();
+    let target = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
     let wants_page = request.method() == "GET" && !path.starts_with("/api/") && !path.starts_with("/static/");
-
-    if bridge.phase() == Phase::Starting {
-        // 画面なら少しだけ待ち、まだなら「起動しています」を出して読み直してもらう。
-        // 画面以外(静的ファイル・API)は始まるまで待つ
-        let limit = if wants_page { Duration::from_millis(400) } else { Duration::from_secs(120) };
-        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
-            return html(200, pages::starting());
-        }
-    }
-    let down = |reason: &str| {
-        if wants_page || path == "/" {
-            html(503, pages::failure(bridge.failure().as_ref(), &bridge.python(), &bridge.stderr_tail(), &log_hint(bridge.root())))
-        } else {
-            json_error(503, "python_down", reason)
-        }
-    };
-    if bridge.phase() != Phase::Started {
-        return down("Python の処理が動いていません。アプリを開き直してください。");
-    }
-
     let host = uri.host().unwrap_or("app.localhost").to_string();
     let mut headers: Vec<(String, String)> = request
         .headers()
@@ -176,32 +102,23 @@ fn handle(bridge: &Bridge, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
         .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
         .collect();
     headers.push(("Host".into(), host));
-
-    match bridge.call(request.method().as_str(), &path, uri.query().unwrap_or(""), headers, request.body()) {
-        Ok(reply) if wants_page && (300..400).contains(&reply.status) => {
-            // **画面の移り先(302 など)は、WebView が独自の宛先ではたどらない**
-            // (「Redirecting...」のまま止まった)。移り先へ自分で移るページに替える
-            let target = reply
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| "/".into());
-            html(200, pages::moving_to(&target))
-        }
-        Ok(reply) => {
-            let mut builder = Response::builder().status(reply.status);
-            for (k, v) in &reply.headers {
-                // 長さと転送の方法は WebView が自分で決める
-                if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
-                    continue;
-                }
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            builder.body(reply.body).unwrap_or_else(|_| json_error(500, "bad_reply", "応答を組み立てられませんでした"))
-        }
-        Err(reason) => down(&reason),
+    let method = request.method().as_str().to_string();
+    let reply = core.handle(&method, &target, &headers, request.into_body());
+    if wants_page && (300..400).contains(&reply.status) {
+        // **画面の移り先(302 など)は、WebView が独自の宛先ではたどらない**
+        // (「Redirecting...」のまま止まった)。移り先へ自分で移るページに替える
+        let to = reply.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone()).unwrap_or_else(|| "/".into());
+        return html(200, pages::moving_to(&to));
     }
+    let mut builder = Response::builder().status(reply.status);
+    for (k, v) in &reply.headers {
+        // 長さと転送の方法は WebView が自分で決める
+        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    builder.body(reply.body).unwrap_or_else(|_| html(500, "応答を組み立てられませんでした".into()))
 }
 
 // ------------------------------------------------------------------
@@ -244,33 +161,31 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 // 終わり方
 // ------------------------------------------------------------------
 /// いちばん大きい窓の × を押した。**画面の「終了」と同じ確認を通る**
-/// (Access の変換など実行中の処理があれば訊く)。
-fn confirm_close(app: AppHandle, bridge: Arc<Bridge>) {
+/// (Access の変換など実行中の処理・保存していない変更があれば訊く)。
+fn confirm_close(app: AppHandle, core: Arc<desktop::Core>) {
     thread::spawn(move || {
-        let json = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let ask = bridge.call("POST", "/api/shutdown", "", json.clone(), b"{}");
-        match ask {
-            Ok(reply) if reply.status == 409 => {
-                let message = serde_json::from_slice::<serde_json::Value>(&reply.body)
-                    .ok()
-                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| "実行中の処理があります。終了しますか?".into());
-                let answer = app
-                    .dialog()
-                    .message(message)
-                    .title(TITLE)
-                    .kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::OkCancelCustom(QUIT_YES.into(), QUIT_NO.into()))
-                    .blocking_show_with_result();
-                if chose_quit(&answer) {
-                    let _ = bridge.call("POST", "/api/shutdown", "", json, br#"{"force": true}"#);
-                    exit_soon(app);
-                }
+        let json = vec![("Content-Type".to_string(), "application/json".to_string()), ("Host".to_string(), "app.localhost".to_string())];
+        let ask = core.handle("POST", "/api/shutdown", &json, b"{}".to_vec());
+        if ask.status == 409 {
+            let message = serde_json::from_slice::<serde_json::Value>(&ask.body)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "実行中の処理があります。終了しますか?".into());
+            let answer = app
+                .dialog()
+                .message(message)
+                .title(TITLE)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(QUIT_YES.into(), QUIT_NO.into()))
+                .blocking_show_with_result();
+            if chose_quit(&answer) {
+                let _ = core.handle("POST", "/api/shutdown", &json, br#"{"force": true}"#.to_vec());
+                exit_soon(app);
             }
-            // 200: Python が「終わってよい」を知らせてくる。来なくても少し待って終える
-            // それ以外(Python が居ない等): そのまま終える
-            _ => exit_soon(app),
+            return;
         }
+        // 200: 本体が「終わってよい」を知らせてくる(on_shutdown)。来なくても少し待って終える
+        exit_soon(app);
     });
 }
 
@@ -292,33 +207,6 @@ fn chose_quit(answer: &MessageDialogResult) -> bool {
     }
 }
 
-/// ブラウザ版が先に動いていた。**理由を窓で出して、何もせずに終わる**(後から開いたほうが止まる)
-fn refuse_and_exit(app: AppHandle, failure: Failure) {
-    thread::spawn(move || {
-        // 窓は Python の返事と並んで作られるので、まだ無いことがある。できるまで少し待って隠す
-        // (理由の画面が後ろに残ると、閉じたあとも「起動できませんでした」が見えて紛らわしい)
-        for _ in 0..30 {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.hide();
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        let text = if failure.hint.is_empty() {
-            failure.message.clone()
-        } else {
-            format!("{}\n\n{}", failure.message, failure.hint)
-        };
-        app.dialog()
-            .message(text)
-            .title(TITLE)
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCustom("閉じる".into()))
-            .blocking_show();
-        app.exit(0);
-    });
-}
-
 fn exit_soon(app: AppHandle) {
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(1500));
@@ -326,14 +214,38 @@ fn exit_soon(app: AppHandle) {
     });
 }
 
-fn main() {
-    let root = app_root();
-    let bridge = Bridge::new(root, bridge::new_token());
+/// 窓がまだ無いときの知らせ(OS の窓で)。ランチャー管理下では出さない(通知の error で伝える)
+fn notice(text: &str) {
+    dbviewer::app_main::notice(text, true);
+}
 
-    let for_protocol = bridge.clone();
-    let for_close = bridge.clone();
-    let for_setup = bridge.clone();
-    let for_exit = bridge.clone();
+/// ブラウザ版・Python 版が先に動いていた: 理由を出して、何もせずに終わる(後から開いたほうが止まる)
+fn refuse(text: &str) -> ! {
+    dbviewer::logging::warn("launcher", &format!("起動しません({CODE_OTHER_RUNNING}): {text}"));
+    control::emit_error("desktop", "already_running_other_mode", text);
+    notice(text);
+    std::process::exit(2);
+}
+
+fn run_desktop() {
+    let core = match desktop::start() {
+        desktop::Start::Go(core) => Arc::new(core),
+        desktop::Start::Other(text) => refuse(&text),
+        desktop::Start::Same(seen) => {
+            if control::launcher() {
+                dbviewer::app_main::emit_reused("desktop", &seen);
+                std::process::exit(0);
+            }
+            // 2つ目の exe: single-instance が開いている窓を前に出して、この exe は終わる
+            run_second();
+            return;
+        }
+    };
+
+    let for_protocol = core.clone();
+    let for_close = core.clone();
+    let for_setup = core.clone();
+    let for_exit = core.clone();
 
     let app = tauri::Builder::default()
         // 2つ目を開こうとしたら、開いている窓を前に出すだけ(多重起動の防止)
@@ -347,9 +259,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol(SCHEME, move |_ctx, request, responder| {
-            let bridge = for_protocol.clone();
+            let core = for_protocol.clone();
             // 要求ごとに別のスレッドで答える(画面は見張り・心拍・操作を同時に出す)
-            thread::spawn(move || responder.respond(handle(&bridge, request)));
+            thread::spawn(move || responder.respond(handle(&core, request)));
         })
         .invoke_handler(tauri::generate_handler![open_window, close_window, open_external])
         .on_window_event(move |window, event| {
@@ -361,34 +273,11 @@ fn main() {
             }
         })
         .setup(move |app| {
-            // 先に動いているものがあれば、何も起こさずに終わる(窓を前に出すのは
-            // single-instance の仕事。使えない環境でも、ここで2つ目を止める)
-            match take_instance_lock(for_setup.root()) {
-                Some(lock) => {
-                    // 終わるまで握っておく
-                    Box::leak(Box::new(lock));
-                }
-                None => {
-                    app.handle().exit(0);
-                    return Ok(());
-                }
-            }
+            // 画面の「終了」・--stop(処理中・未保存が無いと確かめたあと)で終わる
             let handle = app.handle().clone();
-            for_setup.set_on_quit(move || handle.exit(0));
-            // ブラウザ版が動いていたら、理由を出して止まる(同時に動かさない)
+            for_setup.on_shutdown(move || handle.exit(0));
             let handle = app.handle().clone();
-            for_setup.set_on_refused(move |failure| refuse_and_exit(handle.clone(), failure));
-            let handle = app.handle().clone();
-            for_setup.set_on_lost(move || {
-                // 理由の画面を出す(読み直すと `handle` が失敗の画面を返す)
-                if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.eval("location.reload()");
-                }
-            });
-            // Python は別スレッドで起こす。窓はすぐに出す(「起動しています」)
-            let starter = for_setup.clone();
-            thread::spawn(move || starter.start());
-
+            control::set_exit_hook(move || handle.exit(0));
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(app_url("/")))
                 .title(TITLE)
                 .inner_size(1440.0, 900.0)
@@ -398,11 +287,8 @@ fn main() {
                 // Tauri がファイルの落下を横取りしないようにする
                 .disable_drag_drop_handler()
                 .on_navigation(|url| {
-                    if is_app_url(url) {
-                        return true;
-                    }
                     // アプリの外のページは窓の中で開かない(既定のブラウザへ)
-                    false
+                    is_app_url(url)
                 })
                 .build()?;
             Ok(())
@@ -412,10 +298,36 @@ fn main() {
 
     app.run(move |_app, event| {
         if let RunEvent::Exit = event {
-            // 標準入力を閉じて Python に終わってもらう。終わらなければ止める
-            for_exit.shutdown(Duration::from_secs(8));
+            for_exit.finish();
         }
     });
+}
+
+/// 2つ目のデスクトップ版: single-instance に開いている窓を前に出してもらい、窓を作らずに終わる
+fn run_second() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+        .setup(|app| {
+            // single-instance が前に出せなかった環境でも、2つ目の窓は開かない
+            app.handle().exit(0);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("アプリを組み立てられませんでした");
+    app.run(|_, _| {});
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--status") || has("--stop") || has("--browser") || has("--version") || args.first().map(String::as_str) == Some("import-accdb") {
+        attach_console();
+    }
+    let code = dbviewer::app_main::cli(&args, true);
+    if code >= 0 {
+        std::process::exit(code);
+    }
+    run_desktop();
 }
 
 #[cfg(test)]
@@ -443,26 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn ログの場所と錠() {
-        // 環境変数を触るので1つの試験にまとめる(試験は並んで走る)
-        let dir = std::env::temp_dir().join(format!("dbviewer_desktop_test_{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("config")).unwrap();
-        std::fs::write(dir.join("config").join("app.json"), r#"{"local_dir_name": "DBビューア試験"}"#).unwrap();
-        std::env::remove_var("DBVIEWER_LOCAL_DIR");
-        assert!(log_hint(&dir).contains("DBビューア試験"));
-
-        std::env::set_var("DBVIEWER_LOCAL_DIR", dir.join("local"));
-        let first = take_instance_lock(&dir);
-        assert!(first.is_some(), "1つ目は錠を取れる");
-        assert!(take_instance_lock(&dir).is_none(), "2つ目は取れない");
-        drop(first);
-        assert!(take_instance_lock(&dir).is_some(), "1つ目が終われば取れる");
-        std::env::remove_var("DBVIEWER_LOCAL_DIR");
-    }
-
-    #[test]
     fn 止まる理由の符号はpythonと同じ() {
-        // start_app.CODE_OTHER_RUNNING と揃える(tests/test_bridge.py も見ている)
-        assert_eq!(bridge::CODE_OTHER_RUNNING, "other_running");
+        assert_eq!(CODE_OTHER_RUNNING, "other_running");
     }
 }

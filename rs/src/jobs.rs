@@ -153,6 +153,15 @@ pub fn busy_labels() -> Vec<String> {
     running().map(|j| vec![j.label]).unwrap_or_default()
 }
 
+/// 同じ。ただし一覧をまだ読んでいなければ読まない(連携の見回りから呼ぶ。読むのは最初の要求のとき ──
+/// 前回の中断の記録が、Python 版と同じく要求の中で残るように)。読んでいなければ処理も無い
+pub fn busy_labels_if_loaded() -> Vec<String> {
+    if LazyLock::get(&REG).is_none() {
+        return vec![];
+    }
+    busy_labels()
+}
+
 /// 処理が失敗したときの例外(Python の型の名前と文)。
 pub struct Failure {
     pub kind: String,

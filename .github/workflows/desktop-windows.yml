@@ -1,15 +1,16 @@
-# デスクトップ版(Windows)を作って確かめる(python-web-tools と同じ作り)
+# EXE 版(Windows)を作って確かめる
 #
-# 作るもの: DBViewer.exe(成果物 "DBViewer-windows" から取れる)。
-# 配るときは、ツールのフォルダの直下(Start.vbs と同じ場所)に置いてから scripts\make_dist.bat を流す
-# (make_dist が「DBビューア.exe」の名前で配布フォルダに入れる)。
+# 作るもの: DBViewer.exe(Rust。Python を使わない。0.48.0)と、EXE 版の配布物 "DBビューア_EXE"
+# (scripts/make_exe_dist.py。成果物 "DBViewer-windows" から取れる)。
 #
 # 確かめること:
-#   - Python の試験(Windows の上で。標準入出力のやりとり・ファイルの錠は OS で違いが出やすい)
+#   - Python の試験(Windows の上で。Python 版は R10 まで残す。差分試験・連携契約の試験も入る)
 #   - Rust の試験
-#   - 作った exe を本当に起動し、画面が Python から届くこと・ポートで待ち受けないこと・
-#     2つ目は起動しないこと・ブラウザ版は理由を出して止まること・止めたら Python も終わること
+#   - 作った exe を本当に起動し、画面が本体から届くこと・ポートで待ち受けないこと・
+#     2つ目は起動しないこと・Python 版は理由を出して止まること・止めたら子も終わること
 #     (scripts/desktop_smoke.py)
+#   - 標準出力がパイプと bat で取れること(contract/stdout_probe.ps1)と、連携契約 v1 の確認
+#     (contract/contract_check.ps1 -Strict。-Modes は省く = デスクトップ版・ブラウザ版の両方)
 name: デスクトップ版(Windows)
 
 on:
@@ -73,8 +74,35 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python scripts/desktop_smoke.py --exe src-tauri/target/release/DBViewer.exe
 
+      - name: EXE 版の配布物を作る
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python scripts/make_exe_dist.py --exe src-tauri/target/release/DBViewer.exe --out "${{ runner.temp }}/DBViewer_EXE" --no-settings
+
+      - name: 標準出力がパイプと bat で取れる(契約 2・8)
+        shell: pwsh
+        env:
+          DBVIEWER_QUIET: "1"
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'DBViewer_EXE'
+          $exe = Join-Path $dir 'DBビューア.exe'
+          powershell -NoProfile -ExecutionPolicy Bypass -File contract/stdout_probe.ps1 -Dir $dir -Exe $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # -Modes は省く(既定で desktop と browser の両方)。-File では desktop,browser が配列にならない
+      - name: 連携契約 v1 の確認(デスクトップ版・ブラウザ版、-Strict)
+        shell: pwsh
+        env:
+          DBVIEWER_QUIET: "1"
+        run: |
+          $exe = Join-Path (Join-Path $env:RUNNER_TEMP 'DBViewer_EXE') 'DBビューア.exe'
+          powershell -NoProfile -ExecutionPolicy Bypass -File contract/contract_check.ps1 -Exe $exe -AppId nlm.db-viewer -Strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@v6
         with:
           name: DBViewer-windows
-          path: src-tauri/target/release/DBViewer.exe
+          path: |
+            src-tauri/target/release/DBViewer.exe
+            ${{ runner.temp }}/DBViewer_EXE/**
           if-no-files-found: error

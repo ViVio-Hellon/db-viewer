@@ -36,6 +36,14 @@ def rust_bin() -> Path | None:
     return None
 
 
+_KEEPALIVE = re.compile(rb"<!--dbviewer:keepalive-->.*?<!--/dbviewer:keepalive-->", re.S)
+
+
+def _no_keepalive(raw: bytes) -> bytes:
+    """Rust 版が印刷・プレビューの窓に差し込む心拍(R9。連携契約 v1)を取り除く。それ以外は Python 版と同じはず。"""
+    return _KEEPALIVE.sub(b"", raw)
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -78,7 +86,8 @@ class _Server:
                 self.output.append(line.rstrip())
                 del self.output[:-300]
                 for mark in ("起動しました:", "待ち受け開始:"):
-                    if mark in line and "t=" in line and not found:     # Rust はログに合言葉を書かない
+                    # Python は URL に合言葉(?t=)を付ける。Rust は付けない(連携契約 v1 §4。画面に埋め込んである)
+                    if mark in line and ("t=" in line or kind == "rust") and not found:
                         found.append(line.split(mark)[1].split()[0].strip())
                         ready.set()
             ready.set()
@@ -88,9 +97,26 @@ class _Server:
             raise RuntimeError(f"{kind} が起動しませんでした:\n" + "\n".join(self.output[-40:]))
         self.url = found[0]
         self.base = self.url.split("/?")[0].rstrip("/")
-        self.token = self.url.split("t=", 1)[1]
+        self.token = self.url.split("t=", 1)[1] if "t=" in self.url else ""
+        self.lock = self.dir / "local" / "runtime" / "main.lock"
+        if not self.token:
+            self.token = self._token_from_page()
         self.lock = self.dir / "local" / "runtime" / "main.lock"
         self._wait_ready()
+
+    def _token_from_page(self) -> str:
+        """合言葉を main.lock から読む(Rust 版も Python 版の多重起動の判定のために書く)。画面を開くと
+        記録に「画面を開いた」が増えて Python 版と並ばなくなるので、画面からは読まない。"""
+        import time
+        for _ in range(200):
+            try:
+                tok = json.loads(self.lock.read_text(encoding="utf-8")).get("token")
+                if tok:
+                    return tok
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        raise RuntimeError("main.lock から合言葉を読めませんでした")
 
     def _wait_ready(self):
         import time
@@ -112,9 +138,9 @@ class _Server:
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=h)
         try:
             with _LOCAL.open(req, timeout=20) as res:
-                return res.status, {k.lower(): v for k, v in res.headers.items()}, res.read()
+                return res.status, {k.lower(): v for k, v in res.headers.items()}, _no_keepalive(res.read())
         except urllib.error.HTTPError as exc:
-            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, _no_keepalive(exc.read())
 
     def get(self, path, **kw):
         status, headers, raw = self.request(path, **kw)

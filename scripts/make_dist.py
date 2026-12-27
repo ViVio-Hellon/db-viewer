@@ -55,11 +55,11 @@ DEV_ONLY: tuple[str, ...] = ("src-tauri", ".github", "tests", "FOUNDATION_ORIGIN
 EXE_NAME = "DBビューア.exe"
 # 作る配布フォルダの名前(既定の置き場所 `ツールの隣\<これ>_VER版`)
 DIST_FOLDER_NAME = "DBビューア"
-# exe を探す場所(先に見つかったもの)。`--exe` で指定もできる
-EXE_CANDIDATES: tuple[str, ...] = (
-    "DBViewer.exe",
-    "src-tauri/target/release/DBViewer.exe",
-)
+# exe を探す場所(先に見つかったもの)。`--exe` で指定もできる。
+# **0.48.0 から探さない**: いまの DBViewer.exe は Rust 版(EXE 版)で、Python を使わない。配るときは
+# `scripts\make_exe_dist.py` の EXE 版の配布物にする(Python 版の Start.vbs と同じフォルダに置いて取り違えないように)。
+# 前の版(0.47.0 まで)の exe を Python 版に入れたいときだけ `--exe` で渡す
+EXE_CANDIDATES: tuple[str, ...] = ()
 
 # 中にあっても写さないもの(名前で見る。フォルダならその下ごと)
 EXCLUDE_NAMES: tuple[str, ...] = (
@@ -165,9 +165,9 @@ def build(out: Path, *, force: bool = False, make_zip: bool = False,
         shutil.copy2(exe, out / EXE_NAME)
         lines.append(f"デスクトップ版を入れました: {EXE_NAME}(元: {exe})")
     else:
-        lines.append("デスクトップ版(exe)は入っていません。GitHub Actions の「デスクトップ版(Windows)」で"
-                     "作った DBViewer.exe を、ツールのフォルダの直下(Start.vbs と同じ場所)に置いてから"
-                     "作り直してください(無くてもブラウザ版の Start.vbs で動きます)。")
+        lines.append("デスクトップ版(exe)は入っていません。いまの DBViewer.exe は EXE 版(Rust。Python を使わない)なので、"
+                     "scripts\\make_exe_dist.py で EXE 版の配布物を別に作ってください"
+                     "(この Python 版はブラウザ版の Start.vbs で動きます)。")
 
     # 配布設定: 入れる/入れないを**はっきり決める**(--no-settings)
     settings_src = _settings_src()

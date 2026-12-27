@@ -9,6 +9,7 @@
 import { api } from "./api.js";
 import * as nav from "./nav.js";
 import * as unsaved from "./unsaved.js";
+import * as dirty from "./dirty.js";
 
 // 何回続けて失敗したら「切れた」と見なすか。
 // 1回の取りこぼしで赤帯を出すと、かえって信用されなくなる
@@ -52,7 +53,11 @@ async function beat() {
 function alive(body) {
   // このタブの番号も渡す(画面ごとに生き死にを数える)。`sendBeacon` は
   // ヘッダを付けられないので本文に入れる
-  const payload = JSON.stringify({ ...(body || {}), screen_id: window.APP.screenId || "" });
+  // 表か裏か(visible)と、保存していない変更(dirty)を必ず付ける(連携契約 v1。0.48.0)。
+  // サーバは、最後の合図が「表」なら 3 分、「裏」なら 12 時間、合図が途切れるまで待ってから閉じたとみなす
+  const payload = JSON.stringify({
+    visible: isVisible(), ...(body || {}), dirty: dirty.isDirty(), screen_id: window.APP.screenId || "",
+  });
   // 閉じる・裏に回る瞬間は `sendBeacon`。**このあとタブが固まっても**
   // ブラウザが送りきってくれる(`fetch` は捨てられることがある)
   if (body && (body.leaving || body.visible === false) && navigator.sendBeacon) {
@@ -158,6 +163,8 @@ function startAlive() {
   document.addEventListener("resume", () => comeBack(0));
   window.addEventListener("focus", () => comeBack(0));
   window.addEventListener("online", () => comeBack(0));
+  // 保存していない変更ができた・なくなった: すぐ知らせる(--stop がその場で正しく答えるように)
+  document.addEventListener("app:dirty", () => alive({}));
 }
 
 export function startHeartbeat() {

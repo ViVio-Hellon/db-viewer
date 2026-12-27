@@ -2,15 +2,15 @@
 """デスクトップ版(exe)を本当に起動して確かめる(GitHub Actions の Windows でも流す)
 
 python-web-tools の scripts/desktop_smoke.py と同じ作り。確かめること:
-    1. 窓の画面(WebView)が Python から届く
+    1. 窓の画面(WebView)が本体(Rust。0.48.0 から Python は使わない)から届く
        ── 操作の記録(`dbviewer\\dbviewer_記録_<PC>_日付.jsonl`。0.33.0 からツール名のフォルダ)に
           「画面を開いた」(ev=screen)が出る
-          (WebView → 外枠(Rust)→ Python → 外枠 → WebView が1周した証拠)
-    2. **どのプロセスもポートで待ち受けていない**(exe・Python・WebView の子プロセス)
-    3. exe を止めると Python も終わる(取り残さない)
+          (WebView → 外枠(Tauri)→ 本体の振り分け → WebView が1周した証拠)
+    2. **どのプロセスもポートで待ち受けていない**(exe・WebView の子プロセス)
+    3. exe を止めると子プロセス(WebView)も終わる(取り残さない)
     4. 2回目に起動した exe は、窓を出さずにすぐ終わる(戻り値 0)。1つ目は動いたまま
-    5. **ブラウザ版とは同時に動かない**: exe が動いているとき、ブラウザ版(start_app.py)は
-       理由を出して止まる(戻り値 1)
+    5. **Python 版とは同時に動かない**: exe(EXE 版)が動いているとき、Python 版のブラウザ版(start_app.py)は
+       理由を出して止まる(戻り値 1)。同じ DB へ 2 つから書かないため
     6. Windows: 窓に「閉じて」(WM_CLOSE)と頼むと、×と同じ確かめを通って**自分で**終わる
 
 使い方:
@@ -192,7 +192,7 @@ def browser_refused(env: dict) -> bool:
                           env=env, cwd=str(ROOT), capture_output=True, timeout=90)
     err = done.stderr.decode("utf-8", "replace")
     if done.returncode == 1 and "デスクトップ版がもう動いています" in err:
-        print("[OK] デスクトップ版が動いているとき、ブラウザ版は理由を出して止まりました")
+        print("[OK] EXE 版(デスクトップ版)が動いているとき、Python 版のブラウザ版は理由を出して止まりました")
         return True
     print(f"[NG] ブラウザ版が止まりませんでした(戻り値 {done.returncode}): {err[-400:]}")
     return False
@@ -210,6 +210,8 @@ def main() -> int:
                                                   "access_log": False}), encoding="utf-8")
     env = dict(os.environ,
                DBVIEWER_ROOT=str(ROOT),
+               DBVIEWER_APP_ROOT=str(ROOT),
+               DBVIEWER_QUIET="1",
                DBVIEWER_CONFIG_PATH=str(work / "config.json"),
                DBVIEWER_LOCAL_DIR=str(work / "local"),
                DBVIEWER_LOG_DIR=str(work / "logs"))
@@ -232,7 +234,7 @@ def main() -> int:
             break
         time.sleep(0.5)
     if seen:
-        print(f"[OK] 画面が Python から届きました({time.monotonic() - started:.1f}秒): {seen}")
+        print(f"[OK] 画面が本体から届きました({time.monotonic() - started:.1f}秒): {seen}")
     elif ok:
         print("[NG] 時間内に画面が届きませんでした。ログの末尾:")
         logs = log_files(work, "*.log")
@@ -249,7 +251,7 @@ def main() -> int:
             ok = False
         else:
             print(f"[OK] 待ち受けはありません(調べたプロセス {len(tree)} 個)")
-        pythons = [pid for pid in tree if pid != app.pid]
+        pythons = [pid for pid in tree if pid != app.pid]      # 子(WebView)。0.47.0 までは Python も
         ok = second_launch_exits(args.exe, env, app) and ok
         ok = browser_refused(env) and ok
         closed = False
@@ -269,7 +271,8 @@ def main() -> int:
         if not closed and app.poll() is None:
             app.terminate()
         app.wait(timeout=30)
-        deadline = time.monotonic() + 20
+        # WebView2 の子は親が終わってから順に片付く(遅い CI では 20 秒を超えたことがある)
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline and any(alive(p) for p in pythons):
             time.sleep(0.5)
         left = [p for p in pythons if alive(p)]
@@ -277,7 +280,7 @@ def main() -> int:
             print(f"[NG] exe を止めても残ったプロセスがあります: {left}")
             ok = False
         else:
-            print("[OK] exe を止めたら子プロセス(Python など)も終わりました")
+            print("[OK] exe を止めたら子プロセス(WebView)も終わりました")
     print("結果:", "OK" if ok else "NG")
     return 0 if ok else 1
 

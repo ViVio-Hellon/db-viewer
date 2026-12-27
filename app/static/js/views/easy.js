@@ -3,6 +3,7 @@
   列ごとの 表示・入力・印刷・クリック、アクセス権限の行。
   判断(誰が書けるか・値の確かめ)はサーバ(easy_setup.py / simple_table.py)。ここは選ばせて送るだけ。
 */
+import * as dirty from "../dirty.js";
 import { api } from "../api.js";
 import { toast, toastError } from "../toast.js";
 import { confirmBox } from "../askbox.js";
@@ -604,6 +605,8 @@ async function runCharClean() {
 }
 
 export function start() {
+  // かんたん設定の「未保存」の印(列ごと)。閉じると消えるので、保存していない変更に数える(dirty.js)
+  dirty.register("かんたん設定", () => Boolean(document.querySelector("#easyCols .unsaved:not([hidden])")));
   for (const id of ["easyProblem", "easyBody", "easyDb", "easyGoSource", "easyTable", "easyColsWhere",
                     "easyLegacy", "easyCols", "easyColsSave", "easyColsHint", "easyVbaCard", "easyVbaList",
                     "rightsWho", "rightsNow", "rightsWhy", "rightsRecheck", "rightsUsing",

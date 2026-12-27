@@ -1,0 +1,50 @@
+//! DBビューア(Rust 版)の本体。exe は 2 つの入口から使う:
+//! - `src-tauri`(DBViewer.exe): デスクトップ版・ブラウザ版・--status・--stop(連携契約 v1)
+//! - `src/main.rs`(dbviewer): 開発と試験のためのブラウザ版だけの入口
+
+pub mod accdb;
+pub mod access;
+pub mod admin;
+pub mod app_config;
+pub mod app_main;
+pub mod auth;
+pub mod control;
+pub mod db;
+pub mod db_files;
+pub mod desktop;
+pub mod difflib;
+pub mod distribution;
+pub mod easy;
+pub mod export;
+pub mod files;
+pub mod fs_browse;
+pub mod grid;
+pub mod idle;
+pub mod import_diag;
+pub mod jobs;
+pub mod launch_guard;
+pub mod list;
+pub mod local_paths;
+pub mod log_api;
+pub mod logging;
+pub mod office_bridge;
+pub mod office_preview;
+pub mod paths;
+pub mod printing;
+pub mod procinfo;
+pub mod pyval;
+pub mod record;
+pub mod reports;
+pub mod settings_file;
+pub mod settings_page;
+pub mod setup;
+pub mod shared;
+pub mod simple;
+pub mod source_db;
+pub mod sql_builder;
+pub mod table_bring;
+pub mod trace;
+pub mod user_settings;
+pub mod vba;
+pub mod web;
+pub mod why_sheet;

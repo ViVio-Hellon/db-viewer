@@ -4,6 +4,7 @@
 
 import * as dbswitch from "../dbswitch.js";
 import { api } from "../api.js";
+import * as dirty from "../dirty.js";
 import { toast, toastError } from "../toast.js";
 import { confirmBox } from "../askbox.js";
 import * as tabs from "../tabs.js";
@@ -556,6 +557,18 @@ function startBring() {
   if (bring.refresh) bring.refresh.addEventListener("click", runRefresh);
 }
 
+/* 閉じると入力が消える欄(連携契約 v1 の「保存していない変更」。dirty.js) */
+function watchUnsaved() {
+  const label = (p) => {
+    const tab = document.getElementById(p.getAttribute("aria-labelledby") || "");
+    return (tab && tab.textContent.trim()) || p.id;
+  };
+  for (const p of document.querySelectorAll("section.tabpanel")) dirty.watchArea(`設定: ${label(p)}`, p);
+  dirty.watchArea("アクセス権限の行の編集", document.getElementById("accForm"));
+  dirty.watchArea("なぜなぜシート", document.getElementById("logChain"));
+  dirty.watchArea("表を持ってくる", document.getElementById("bringDialog"));
+}
+
 export function start(state) {
   for (const id of ["statusGrid", "dbPathText", "dbPath", "dbRecent", "dbSelect", "dbClear", "dbAddBox", "dbListWhere",
                     "refDir", "refDirReal", "exportDir", "exportDirReal", "exportDirState", "refDirState", "exportEncoding",
@@ -568,6 +581,7 @@ export function start(state) {
     el[id] = document.getElementById(id);
   }
   LEVEL_LABEL = state.level_label || {};
+  watchUnsaved();
   tabs.attachAll();
   startBrowser();
   startBring();

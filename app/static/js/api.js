@@ -7,6 +7,7 @@
 */
 
 import * as busy from "./busy.js";
+import * as dirty from "./dirty.js";
 
 const TOKEN = window.APP.token;
 
@@ -52,7 +53,8 @@ async function request(path, options = {}) {
     250ms より速く返るものには何も出さない ── 一瞬で終わるものに
     待機の姿を出すと、画面がちらつくだけになる。
   */
-  const done = busy.mark(busy.pressed());
+  const pressed = busy.pressed();
+  const done = busy.mark(pressed);
   try {
     const res = await fetch(path, {
       ...options,
@@ -76,6 +78,8 @@ async function request(path, options = {}) {
       const err = new ApiError(res.status, body, res.headers.get("X-Request-Id") || "");
       throw err;
     }
+    // 保存のボタンで書く要求が通った: その入れ物の「保存していない変更」を戻す(dirty.js)
+    if ((options.method || "GET") !== "GET" && !(body && body.ok === false)) dirty.saved(pressed);
     return body;
   } finally {
     done();

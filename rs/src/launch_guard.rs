@@ -299,7 +299,7 @@ impl Guard {
         match f.try_lock() {
             Ok(()) => {
                 let owner = serde_json::json!({"kind": kind, "pid": std::process::id(), "started_at": now(),
-                    "proc_started": procinfo::own_start_epoch(), "app_root": crate::app_config::app_root().display().to_string()});
+                    "proc_started": procinfo::own_start_epoch(), "app_root": crate::app_config::app_root().display().to_string(), "runtime": "rust"});
                 let _ = std::fs::write(self.runtime("app_owner.json"), owner.to_string());
                 let label = if kind == "desktop" { "デスクトップ版" } else { "ブラウザ版" };
                 crate::logging::info("launch_guard", &format!("同時起動の錠を取りました: {} ({label})", path.display()));

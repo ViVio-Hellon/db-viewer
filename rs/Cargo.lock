@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "dbviewer"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "axum",
  "base64",
@@ -233,6 +233,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tower",
  "unicode-normalization",
  "uuid",
  "windows-sys 0.59.0",

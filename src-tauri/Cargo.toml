@@ -1,10 +1,9 @@
-# DBビューア デスクトップ版の外枠(Rust/Tauri)。業務の処理は Python(`bridge.py`)が持つ。
-# ここが持つのは: 窓・Python の起動と監視・多重起動の防止・ブラウザ版との同時起動の断り・
-# 終了の確認・帳票の窓。python-web-tools(梱包資材総合ツール)の外枠と同じ作り。
-# 詳しくは docs/08_デスクトップ版.md
+# DBビューア(exe は 1 つ: DBViewer.exe)。窓(Tauri)はここ、業務の処理は Rust の本体 `../rs`(dbviewer)。
+# 引数なし = デスクトップ版(ポートを開かない)/ --browser = ブラウザ版 / --status / --stop(連携契約 v1)。
+# Python は使わない(Python 版は R10 まで、リポジトリの bat / vbs から別に動く)。
 [package]
 name = "dbviewer-desktop"
-version = "0.47.0"
+version = "0.48.0"
 edition = "2021"
 publish = false
 
@@ -27,6 +26,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+dbviewer = { path = "../rs" }
 
 [profile.release]
 opt-level = "s"

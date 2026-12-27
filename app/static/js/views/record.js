@@ -5,6 +5,7 @@
   ここは並べて、補助入力(マスタ / フィールド / フォルダ / 数値 / カレンダー)を
   ダイアログで出し、変えた欄を橙にして、実行を頼むだけ。
 */
+import * as dirty from "../dirty.js";
 import { api, tokenUrl } from "../api.js";
 import { toast, toastError } from "../toast.js";
 import { confirmBox } from "../askbox.js";
@@ -68,6 +69,7 @@ function markChanged(inp, f) {
   inp.classList.remove("is-required-ng");
   // VBA TEXTChangeEvents: Tag(元の値) と違えば橙
   inp.classList.toggle("is-changed", inp.value !== f.original);
+  dirty.changed();
 }
 
 function onKey(event, inp, f) {
@@ -216,6 +218,8 @@ async function execute() {
     }
     if (res.ok) {
       toast(res.message, "ok");
+      executed = true;
+      dirty.changed();
       location.href = "/list";
       return;
     }
@@ -230,7 +234,12 @@ async function execute() {
   }
 }
 
+let executed = false;
+
 export function start(mode, key, click) {
+  // 新規・修正で値を変えて、まだ実行していない(閉じると消えるので、保存していない変更に数える。dirty.js)
+  dirty.register("レコード画面", () => !executed && state.mode !== "参照" && state.mode !== "削除"
+    && Boolean(el.recFields && el.recFields.querySelector(".is-changed")));
   for (const id of ["recTitle", "recFields", "recProblem", "recNav", "navPrev", "navNext", "navKeys", "btnBack", "btnExe", "recMode",
                     "helper", "helperTitle", "helperNote", "helperBody", "helperOk", "helperClear"]) el[id] = document.getElementById(id);
   state.click = click || "ButtonClick";

@@ -25,3 +25,8 @@ rs/assets/*.bin binary
 rs/assets/*.html text eol=lf
 rs/assets/*.css text eol=lf
 rs/assets/*.js text eol=lf
+
+# 連携契約の確認スクリプト(ランチャーの原本の写し。Windows PowerShell 5.1 が読むので改行と BOM を変えさせない)
+contract/*.ps1 -text
+# EXE 版の入口(CP932 + CRLF。Python 版の入口とは別の置き場所)
+exe版/*.txt -text

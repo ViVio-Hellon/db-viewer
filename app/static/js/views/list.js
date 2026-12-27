@@ -8,7 +8,7 @@
 */
 import { api, tokenUrl } from "../api.js";
 import { toast, toastError } from "../toast.js";
-import { openWindow } from "../desktop.js";
+import { openWindow, isDesktop } from "../desktop.js";
 import { createGrid } from "../grid.js";
 import * as out from "../export_ui.js";
 import { createHelpers } from "../helpers.js";
@@ -183,10 +183,42 @@ function renderDetail(row) {
   el.detail.replaceChildren(head, dl);
 }
 
-function setDetail(on) {
+/* 詳細欄を出すか。Rust 版(0.48.0)はサーバの設定(user_config の list_detail)に置く ── ブラウザ版はポートが
+   毎回変わり、localStorage が残らないため。道が無い版(Python 版)では、これまでどおり localStorage。
+   localStorage にも書いておく(前の版に戻したとき、前と同じに見えるように) */
+let detailOnServer = false;
+
+function setDetail(on, { remember = true } = {}) {
   el.lvBody.classList.toggle("no-detail", !on);
   el.actDetail.setAttribute("aria-pressed", String(on));
+  if (!remember) return;
   try { localStorage.setItem(DETAIL_KEY, on ? "1" : "0"); } catch { /* 覚えられないだけ */ }
+  if (detailOnServer) api.post("/api/list/detail", { detail: on }).catch(() => { /* 覚えられないだけ */ });
+}
+
+function storedDetail() {
+  try {
+    const v = localStorage.getItem(DETAIL_KEY);
+    return v === null ? null : v !== "0";
+  } catch { return null; }
+}
+
+/* 最初の表示。サーバに値があればそれ。無ければ: デスクトップ版は宛先が前と同じなので、localStorage の
+   前の値を引き継いでサーバへ移す。ブラウザ版は前の値が見えないので既定(出す) */
+async function initDetail() {
+  let res = null;
+  try { res = await api.get("/api/list/detail"); } catch { res = null; }
+  if (!res || !("detail" in res)) {               // 道が無い(Python 版)
+    const old = storedDetail();
+    setDetail(old === null ? true : old, { remember: false });
+    return;
+  }
+  detailOnServer = true;
+  if (res.detail === true || res.detail === false) { setDetail(res.detail, { remember: false }); return; }
+  const old = isDesktop ? storedDetail() : null;
+  if (old === null) { setDetail(true, { remember: false }); return; }
+  setDetail(old, { remember: false });
+  api.post("/api/list/detail", { detail: old }).catch(() => { /* 次の起動でまた移す */ });
 }
 
 /* ---------------- 新規・修正・参照・削除(判断はレコード画面) ---------------- */
@@ -451,9 +483,8 @@ export function start() {
     out.openSaveDialog({ title: data.setup.main_table, columns: t.cols, rows: t.rows });
   });
   el.actDetail.addEventListener("click", () => setDetail(el.lvBody.classList.contains("no-detail")));
-  let detailOn = true;
-  try { detailOn = localStorage.getItem(DETAIL_KEY) !== "0"; } catch { /* 既定は出す */ }
-  setDetail(detailOn);
+  setDetail(true, { remember: false });           // 読み終わるまでは既定(出す)
+  initDetail();
   el.listReload.addEventListener("click", () => load());
   el.listTable.addEventListener("change", () => { grid.select(null); load(el.listTable.value); });
   document.addEventListener("app:health", onHealth);

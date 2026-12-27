@@ -41,14 +41,17 @@
 
 ## 3. 移行後の構成
 ```
-DBViewer.exe(Rust、1 つ)
- ├─ Web サーバ: Axum(127.0.0.1:8790〜8793。いまと同じ)
+DBViewer.exe(Rust、1 つ。配るときの名前は DBビューア.exe)
+ ├─ Web サーバ: Axum(ブラウザ版だけ。127.0.0.1 のポート 0 = OS が割り当てる。連携契約 v1 §4。固定ポートには戻らない)
  ├─ 画面: minijinja(Jinja2 と同じ書き方)で既存テンプレートをそのまま描く。JS/CSS は exe に埋め込み
  ├─ SQLite: rusqlite(bundled = SQLite を exe に内蔵。DLL 不要)。FORMAT・VBADATE を同じ動きで登録
- ├─ 起動の形: 引数なし → ブラウザ版(ブラウザを開く) / --desktop → 窓(Tauri + WebView2)
+ ├─ 起動の形(連携契約 v1 §2): 引数なし → デスクトップ版(窓。Tauri + WebView2。ポートを開かない) /
+ │    --browser → ブラウザ版 / --launcher-protocol 1 → ランチャー管理下(標準出力に JSON Lines) / --status / --stop
  ├─ 外部連携: cscript.exe + 既存の VBScript(Access 取り込み・PDF 化)を Rust から起こす(いまと同じ)
  └─ 設定・ログ・控え: いまと同じ場所・同じ書式(user_config.json・jsonl・控えのファイル名)
-Start.vbs / start.bat / stop.bat → DBViewer.exe を起こすだけに書き換え(CP932+CRLF は守る)
+EXE 版の Start.vbs / start.bat / stop.bat / launcher_check.bat / launcher_stop.bat は `exe版\` に置く(中身は exe の
+呼び出しだけ。CP932+CRLF)。リポジトリ直下の Start.vbs / start.bat / stop.bat は Python 版の入口のまま(R10 まで)。
+(2026-12-27 指示2 で「8790〜8793」「引数なし＝ブラウザ版・--desktop＝窓」を連携契約 §2・§4 に読み替えた)
 ```
 
 ### Python の部品 → Rust の置き換え
@@ -119,6 +122,7 @@ Start.vbs / start.bat / stop.bat → DBViewer.exe を起こすだけに書き換
 ## 9. 進み具合
 | 段 | 状態 | 中身・確かめたこと |
 |---|---|---|
+| R9 | 済(2026-12-27) | 連携契約 v1 の対応とデスクトップ版の Rust 化(0.48.0)。rs/ をライブラリにして DBViewer.exe 1 つに(デスクトップ版は Python を使わず、窓の要求を本体の振り分けへ直に渡す。ポートを開かない)。ブラウザ版はポート 0・URL は入口だけ(合言葉を URL に付けない)。`--launcher-protocol 1`・ready/error の通知・`--status`・`--stop`(処理中・未保存なら 3、`--force` で止める)・別モードは already_running_other_mode・2 つ目は reused。Python 版とは同時起動の錠(app.lock)で同時に動かない。保存していない変更を画面から心拍で知らせる(dirty.js)。自動終了は表の画面 3 分・裏の画面 12 時間・閉じた知らせは今のまま 8 秒・スリープ中は数えない・処理中と未保存なら終わらない。印刷・プレビューの窓も心拍を送る。一覧の詳細欄は user_config の `list_detail` へ(ブラウザ版は既定から・デスクトップ版は前の値を引き継ぐ)。EXE 版の入口は `exe版\`、配布物は scripts/make_exe_dist.py。確認: tests/test_contract.py・test_ui_unsaved.py・test_exe_entry.py、Windows の CI で contract/contract_check.ps1 -Strict。**R10 には入らない(実機での確認待ち)** |
 | R8 | 済(2026-12-26) | 記録を読む側: `/api/log/client`・`events`・`chain`・`open`・`sheet`(GET/POST)・`export`・`summary`。出来事の呼び名・画面の名前・なぜなぜの下書き(事実だけ)・なぜなぜシートの保存(PC ごとの jsonl、いちばん新しい保存が効く)・エラー一覧の CSV(Shift_JIS、ログの置き場所の 書き出し へ。ダウンロードしない)・前の置き場所とほかの PC の記録も読む。思わぬエラーの記録に「かかった時間」を足した(Python に合わせた)。例外の場所(トレースバック)は Python にしか無いので比べない。差分試験 +2 件。**R9 には入らない(ランチャー連携の指示待ち)** |
 | R7 | 済(2026-12-26) | VBA 版の道: レコードの編集画面(`/record`・`/api/record/form`・`execute`・`choices`・`new-code`・`open-file`・`icon`)と一覧の 1 マスの直し(`/api/list/cell`・`value`)、`/master`・`/browse` は一覧へ。入力形式の解釈(自由・専用フォーム・表示だけ・自動・カレンダー・数値・数値変換・マスタ・フィールド・フォルダ・ルール適用外)、adoSQL(質問 → はい/いいえ → 書く。VBA の癖のまま)、履歴(H_)・採番(GetNewNo・GetNewCode)・マスタ連動・ICON・ファイル参照、画面が読んだときの行と違えば書かない。差分試験 +2 件(画面の HTML・40 余りの要求の答え・本体と履歴の DB の中身・記録・閲覧のみ) |
 | R6b | 済(2026-12-26) | 長時間処理(`/api/jobs`): 走っているものと最近の 20 件・段(文言が変わったら次の段)・`cache/jobs.json` に残す・前の起動で実行中だった記録は「中断」に倒す・同時に 2 つ走らせない。停止(`/api/shutdown`)は処理中なら止めずに理由を返す(force で中断)、自動終了も処理中は落とさない、health の `job`。Access 取り込み(`/api/settings/accdb-import`): 元・保存先の決め方(フォルダだけなら同じ名前・拡張子の付け替え)と、変換を長時間処理で走らせる。記録の例外の欄を例外そのものの文で書けるようにした(`log.exception` と同じ)。差分試験 +1 件(中断への倒し方・断り・取り込みの失敗まで・記録)と Rust の試験(1 つずつ) |
