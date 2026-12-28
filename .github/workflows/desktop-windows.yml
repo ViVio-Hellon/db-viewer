@@ -1,14 +1,15 @@
-# EXE 版(Windows)を作って確かめる
+# EXE 版(Windows)を作って確かめる(R10 から Python は使わない。試験は Rust と Node)
 #
-# 作るもの: DBViewer.exe(Rust。Python を使わない。0.48.0)と、EXE 版の配布物 "DBビューア_EXE"
-# (scripts/make_exe_dist.py。成果物 "DBViewer-windows" から取れる)。
+# 作るもの: DBViewer.exe と、EXE 版の配布物の zip "DBViewer_EXE.zip"(tools/make_exe_dist.mjs。
+# 成果物 "DBViewer-windows" から取れる。展開して「試しに起動.bat」をダブルクリックすれば試せる)。
 #
 # 確かめること:
-#   - Python の試験(Windows の上で。Python 版は R10 まで残す。差分試験・連携契約の試験も入る)
-#   - Rust の試験
-#   - 作った exe を本当に起動し、画面が本体から届くこと・ポートで待ち受けないこと・
-#     2つ目は起動しないこと・Python 版は理由を出して止まること・止めたら子も終わること
-#     (scripts/desktop_smoke.py)
+#   - 本体の試験(rs。連携契約の結合試験 rs/tests/contract.rs を含む)・外枠の試験
+#   - 画面の試験(tools/ui_flow.test.mjs。ブラウザでボタンを押す)・入口と配布物の試験
+#   - 作った exe を起動し、画面が届く・待ち受けない・2 つ目は起動しない・別モードは止まる・止めたら子も終わる
+#     (tools/desktop_smoke.mjs)
+#   - zip を展開して「試しに起動.bat」で起こす(要るものが揃う・写しで動く・本番の場所に書かない)
+#   - 窓のボタンを押す(tools/desktop_ui_check.mjs)
 #   - 標準出力がパイプと bat で取れること(contract/stdout_probe.ps1)と、連携契約 v1 の確認
 #     (contract/contract_check.ps1 -Strict。-Modes は省く = デスクトップ版・ブラウザ版の両方)
 name: デスクトップ版(Windows)
@@ -24,20 +25,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-node@v5
         with:
-          python-version: "3.12"
+          node-version: "22"
 
-      - name: Python の部品を入れる
-        run: python -m pip install -r requirements.txt
-
-      # 画面を動かす試験(tests/test_ui_flow.py)のためだけ。ライン PC には入れない。
-      # 入れられなくても試験は飛ばすだけなので、ここで止めない
-      - name: 画面の試験の部品を入れる(CI だけ)
-        continue-on-error: true
+      # 試験(画面を動かす試験・窓のボタンの確かめ)と配布物づくりのためだけ。現場の PC には入れない
+      - name: 試験の部品を入れる(CI だけ)
+        working-directory: tools
         run: |
-          python -m pip install playwright
-          python -m playwright install chromium
+          npm install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -47,24 +46,23 @@ jobs:
             src-tauri
             rs
 
-      # Rust 版(移行中。docs/Rust移行設計.md)。組み立てて試験を流し、Python の試験の中の差分試験
-      # (tests/test_rust_parity.py)が Python 版と並べて比べる
-      - name: Rust 版の試験と組み立て
+      # 本体の試験(単体と、連携契約の結合試験 rs/tests/contract.rs)と、試験用の入口(dbviewer)を組み立てる
+      - name: 本体の試験と組み立て
         working-directory: rs
-        # pwsh は cargo の失敗で止まらないので、1 つずつ終了コードを見る(R8 まで落ちても通っていた)
+        # pwsh は cargo の失敗で止まらないので、1 つずつ終了コードを見る
         run: |
           cargo test -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Python の試験
-        env:
-          PYTHONIOENCODING: utf-8
-        # 落ちた試験は注釈(API で読める)にも出す
-        run: python .github/ci_test_report.py
+      - name: 画面の試験(ボタンを押して開く・表示・保存・出力・二重起動・未保存)と、入口・配布物・JS の試験
+        working-directory: tools
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Rust の試験
+      - name: 外枠の試験
         working-directory: src-tauri
         run: cargo test --release
 
@@ -73,14 +71,10 @@ jobs:
         run: cargo build --release
 
       - name: 作った exe を起動して確かめる
-        env:
-          PYTHONIOENCODING: utf-8
-        run: python scripts/desktop_smoke.py --exe src-tauri/target/release/DBViewer.exe
+        run: node tools/desktop_smoke.mjs --exe src-tauri/target/release/DBViewer.exe
 
-      - name: EXE 版の配布物を作る
-        env:
-          PYTHONIOENCODING: utf-8
-        run: python scripts/make_exe_dist.py --exe src-tauri/target/release/DBViewer.exe --out "${{ runner.temp }}/DBViewer_EXE" --no-settings --zip
+      - name: EXE 版の配布物を作る(要るものが欠けたら失敗)
+        run: node tools/make_exe_dist.mjs --exe src-tauri/target/release/DBViewer.exe --out "${{ runner.temp }}/DBViewer_EXE" --no-settings --zip
 
       # 人が試すときと同じ: zip を展開して「試しに起動.bat」を押す(引数なし = デスクトップ版の窓)。
       # 写しのデータで動き、本番の場所(%LOCALAPPDATA%\DBViewer)に何も書かないことも見る
@@ -96,7 +90,7 @@ jobs:
           Expand-Archive -Path (Join-Path $env:RUNNER_TEMP 'DBViewer_EXE.zip') -DestinationPath $x -Force
           $dir = Join-Path $x 'DBViewer_EXE'
           $need = @('DBビューア.exe','試しに起動.bat','Start.vbs','start.bat','stop.bat','launcher_check.bat','launcher_stop.bat',
-                    'config\app.json','dbviewer\accdb_bridge\bridge.vbs','dbviewer\office_bridge\office_pdf.vbs',
+                    'scripts\make_shortcuts.vbs','config\app.json','dbviewer\accdb_bridge\bridge.vbs','dbviewer\office_bridge\office_pdf.vbs',
                     '試し用データ\作業標準管理システム.sqlite3','試し用データ\user_config.json')
           $missing = @($need | Where-Object { -not (Test-Path (Join-Path $dir $_)) })
           if ($missing.Count -gt 0) { Write-Host "[NG] zip に欠けているもの: $($missing -join ', ')"; exit 1 }
@@ -128,9 +122,8 @@ jobs:
           Write-Host '[OK] 本番の設定・ローカル領域には何も書いていません'
 
       - name: 窓のボタンを押して確かめる(開く・表示・保存・未保存の停止・二重起動)
-        env:
-          PYTHONIOENCODING: utf-8
-        run: python scripts/desktop_ui_check.py --exe "${{ runner.temp }}/DBViewer_EXE/DBビューア.exe"
+        working-directory: tools
+        run: node desktop_ui_check.mjs --exe "${{ runner.temp }}/DBViewer_EXE/DBビューア.exe"
 
       - name: 標準出力がパイプと bat で取れる(契約 2・8)
         shell: pwsh

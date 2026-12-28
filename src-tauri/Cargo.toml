@@ -3,7 +3,7 @@
 # Python は使わない(Python 版は R10 まで、リポジトリの bat / vbs から別に動く)。
 [package]
 name = "dbviewer-desktop"
-version = "0.48.0"
+version = "0.49.0"
 edition = "2021"
 publish = false
 

@@ -25,41 +25,42 @@ Excel VBA + Access（.accdb）で動いている「汎用システム」（現�
 
 ## 前提（配布先 PC の制約）
 
-- Python は標準ライブラリ + Flask + waitress のみ（python-web-tools と同じ。判断事項 D10）
-- Access の読み取りは `cscript.exe → VBScript → ADODB.Connection → Microsoft ACE OLE DB → .accdb` の経路で行い、pyodbc 等は使わない
-- 業務データは共有フォルダ上の SQLite（.sqlite3）に置き、VBA と同じ業務結果になることをテストで確認する
+- 0.49.0 から **Python を使わない**(DBViewer.exe 1 つ。本体は Rust の `rs/`、窓は `src-tauri/`)。現場の PC に
+  Python・Rust・Node などを入れる必要は無い。Python 版は印 `before-r10`(コミット f142a8b)まで
+- Access の読み取りは `cscript.exe → VBScript → ADODB.Connection → Microsoft ACE OLE DB → .accdb` の経路のまま
+- 業務データは共有フォルダ上の SQLite（.sqlite3）。設定・ログの置き場所と形は前の版と同じ
 
 ## 起動とテスト
 
 ```
-DBビューア.exe                                 # デスクトップ版(配布フォルダの直下。ポートを使わない)
-Start.vbs                                      # ブラウザ版(予備。ブラウザが開く)
-start.bat --check                              # 環境確認だけ
-python3 -m unittest discover -s tests -t .     # 全テスト(183 件)
-cd src-tauri && cargo test --release           # 外枠(Rust)の試験
+DBビューア.exe                     # デスクトップ版(窓。ポートを開かない)
+Start.vbs                          # ブラウザ版(DBビューア.exe --browser)
+試しに起動.bat                     # 試し用データの写しで起こす(本番の設定・共有 DB に書かない)
+DBビューア.exe --status / --stop   # 状態・停止(連携契約 v1。docs/連携契約_v1.md)
+cd rs && cargo test -- --test-threads=1        # 本体の試験(連携契約の結合試験を含む)
+cd tools && npm install && npm test             # 画面の試験(Playwright)・入口と配布物の試験
+cd src-tauri && cargo test --release           # 外枠の試験
 ```
 
-ブラウザ版とデスクトップ版は同時に動きません(後から開いたほうが理由を出して止まる)。
-配り方: GitHub Actions の成果物 `DBViewer.exe` を直下に置いて `scripts\make_dist.bat` → 配布フォルダを配る →
-配った先で `scripts\make_shortcuts.vbs` を押す([docs/08](docs/08_デスクトップ版.md))。
-同じ設定(設定ファイル・開く DB・置き場所・管理者パスワード)で始めさせたいときは、先に 設定 →「配布設定」で書き出す
-(配った先が起動時に読み込む。その PC で変えた設定は上書きしない。0.30.0)。
+配り方: GitHub Actions の成果物の `DBViewer_EXE.zip` を配る(`node tools/make_exe_dist.mjs --zip` で作れる)。
+展開したフォルダの `試しに起動.bat` で試せる。配った先で `scripts\make_shortcuts.vbs` を押すとショートカットができる。
+同じ設定で始めさせたいときは、先に 設定 →「配布設定」で書き出す(配った先が起動時に読み込む)。
 
 初回は 設定 → Access 取り込み で `.accdb` を `.sqlite3` にします（Windows の cscript + ACE）。
 その後に Access で足した表は「表を持ってくる…」で表ごとに足せます（本体を丸ごと差し替えない）。
-詳しくは [docs/05_起動と使い方.md](docs/05_起動と使い方.md)。
 
 ## 構成
 
 ```
-Start.vbs / start.bat / stop.bat    ブラウザ版の起動・停止(python-web-tools 複製)
-bridge.py / src-tauri/              デスクトップ版: Python の入口(標準入出力) / 外枠(Rust・Tauri)
-scripts/                            make_dist(配布フォルダ)・make_shortcuts.vbs・desktop_smoke・アイコン
-start_app.py / server.py / …        起動制御・待機画面・監視・停止(複製)
-app/                                Flask: routes(health, settings, auth, list, record, master, browse, report) / templates / static
-dbviewer/                           業務: config, shared_db, settings_tables, sql_builder, filters, records, auth, editing,
-                                    ado_sql, numbering, history, input_types, choices, master_admin, table_browse,
-                                    reports/, xlsx_append, accdb_bridge/, presenters/, vba_compat
-tests/                              ゴールデンテスト(実データ TSV) + API + 起動ファイル
-docs/                               解析 / 調査 / 計画 / 不明点・判断 / 使い方 / 検証結果
+rs/                 本体(Rust): 画面の振り分け・業務の処理・連携契約(control.rs)・ブラウザ版の待ち受け
+src-tauri/          DBViewer.exe(窓。rs を組み込む)
+app/static・templates  画面(exe に埋め込む)
+dbviewer/*.vbs      Access を読む・Excel/Word を PDF にする VBScript(実行時に exe の隣から読む)
+config/app.json     app_id・表示名・版
+exe版/              配布物の入口(Start.vbs・start.bat・stop.bat・launcher_check.bat・launcher_stop.bat・試しに起動.bat)
+scripts/make_shortcuts.vbs  配った先でショートカットを作る
+tools/              試験と配布物づくり(Node。CI と開発の PC だけ)
+contract/           連携契約の確認スクリプト(ランチャーの原本の写し)
+tests/fixtures/     基準データ(実データ由来。試し用データの元)
+docs/               解析 / 調査 / 計画 / 移行設計 / 連携契約
 ```

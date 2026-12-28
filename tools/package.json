@@ -1,0 +1,11 @@
+{
+  "name": "dbviewer-tools",
+  "private": true,
+  "description": "DBビューアの試験と配布物づくり(CI と開発の PC だけ。現場の PC には要らない)",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"*.test.mjs\""
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
