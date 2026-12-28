@@ -47,6 +47,9 @@ def main() -> int:
     with sqlite3.connect(db) as c:
         c.execute("CREATE TABLE 作業 (管理番号 INTEGER, 作業名 TEXT, 作業NO TEXT)")
         c.executemany("INSERT INTO 作業 VALUES (?,?,?)", [(1, "ﾊﾝﾏｰの取り扱い", "0-1-1"), (2, "台車", "0-3-1")])
+        # 表が 1 つだけだと「表を選ぶ」欄は隠れる。選ぶ操作も確かめるため 2 つにする
+        c.execute("CREATE TABLE 別の表 (名前 TEXT)")
+        c.execute("INSERT INTO 別の表 VALUES ('x')")
     out_dir = work / "出力先"
     cfg = work / "user_config.json"
     cfg.write_text(json.dumps({"db_path": str(db), "access_log": False, "export_dir": str(out_dir)}), encoding="utf-8")
@@ -94,8 +97,11 @@ def main() -> int:
             page.on("pageerror", lambda e: errors.append(str(e)))
             # 1. 一覧
             page.wait_for_selector("#listTable option", state="attached", timeout=60000)
+            page.wait_for_selector("#listTable:not([hidden])", timeout=60000)
             page.select_option("#listTable", "作業")
+            page.wait_for_function("() => document.querySelector('#listTable').value === '作業'")
             page.wait_for_selector(".grid__table tbody tr", timeout=30000)
+            page.wait_for_timeout(500)
             rows = page.eval_on_selector_all(".grid__table tbody tr", "t => t.length")
             check(rows == 2, "一覧が開き、行が出ました(2 行)", f"一覧の行が {rows}")
             # 2. 行を足す
