@@ -72,7 +72,10 @@ class UiFlowTest(unittest.TestCase):
             c.execute("CREATE TABLE 古い表 (名前 TEXT)")
             c.executemany("INSERT INTO 古い表 VALUES (?)", [("x",), ("y",)])
         cfg = root / "c.json"
-        cfg.write_text(json.dumps({"db_path": str(cls.db), "access_log": False}), encoding="utf-8")
+        cls.export_dir = root / "出力先"
+        cfg.write_text(json.dumps({"db_path": str(cls.db), "access_log": False, "export_dir": str(cls.export_dir)}),
+                       encoding="utf-8")
+        cls.cfg = cfg
         # 置き場所はぜんぶこの試験だけのものにする。ほかの試験が作った配布設定(DBVIEWER_DISTRIBUTION_DIR)を
         # 引き継ぐと、起動したときにそれを読み込んで接続先が替わってしまう(全部の試験を流したときだけ落ちた)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("DBVIEWER_", "FAKE_OFFICE"))}
@@ -80,9 +83,8 @@ class UiFlowTest(unittest.TestCase):
                    DBVIEWER_LOCAL_DIR=str(root / "local"), DBVIEWER_DISTRIBUTION_DIR=str(root / "配布設定"),
                    PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         cls.settings_file = root / "DBビューア設定.sqlite3"
-        cls.proc = subprocess.Popen([sys.executable, "-c", CHILD.format(root=str(ROOT), port=_free_port())],
-                                    env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace")
+        cls.env = env
+        cls.proc = cls._spawn(env)
         cls.url = cls._wait_url()
         cls.base = cls.url.split("/?")[0].rstrip("/")
         cls._pw = sync_playwright().start()
@@ -93,6 +95,13 @@ class UiFlowTest(unittest.TestCase):
         cls.page = cls.browser.new_page(viewport={"width": 1400, "height": 900})
         cls.errors = []
         cls.page.on("pageerror", lambda e: cls.errors.append(str(e)))
+
+    @classmethod
+    def _spawn(cls, env: dict) -> subprocess.Popen:
+        """Python 版を起こす(Rust 版は RustUiFlowTest が差し替える)。"""
+        return subprocess.Popen([sys.executable, "-c", CHILD.format(root=str(ROOT), port=_free_port())],
+                                env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace")
 
     @classmethod
     def _wait_url(cls) -> str:
@@ -267,6 +276,105 @@ class UiFlowTest(unittest.TestCase):
         pg.click("text=絞り込みを解除")
         pg.wait_for_timeout(200)
         self.assertEqual(rows(), 3)
+
+    def test_7_add_edit_delete_row(self):
+        """一覧: 行を足す → 直す → 消す(ボタンを押して、DB に書かれたことまで見る)。"""
+        self.open_list("作業")
+        pg = self.page
+        count = lambda: sqlite3.connect(self.db).execute("SELECT COUNT(*) FROM 作業").fetchone()[0]
+        before = count()
+        pg.click("#actNew")
+        pg.wait_for_selector("dialog[open] #rfFields")
+        pg.fill('dialog[open] #rfFields label:has-text("作業名") input, dialog[open] #rfFields label:has-text("作業名") textarea', "自動で足した行")
+        pg.click("dialog[open] #rfSave")
+        pg.wait_for_function("() => !document.querySelector('dialog[open] #rfFields')", timeout=10000)
+        pg.wait_for_function("() => /自動で足した行/.test(document.querySelector('.grid__table').innerText)", timeout=10000)
+        self.assertEqual(count(), before + 1)
+        # 直す(足した行が選ばれている)
+        pg.click("#actEdit")
+        pg.wait_for_selector("dialog[open] #rfFields")
+        pg.fill('dialog[open] #rfFields label:has-text("作業名") input, dialog[open] #rfFields label:has-text("作業名") textarea', "自動で直した行")
+        pg.click("dialog[open] #rfSave")
+        pg.wait_for_function("() => /自動で直した行/.test(document.querySelector('.grid__table').innerText)", timeout=10000)
+        with sqlite3.connect(self.db) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM 作業 WHERE 作業名 = '自動で直した行'").fetchone()[0], 1)
+        # 消す(確かめの窓で「削除する」)
+        pg.click(".grid__table tbody tr:has-text('自動で直した行')")
+        pg.click("#actDelete")
+        pg.wait_for_selector(".askbox[open]")
+        pg.click('.askbox[open] [data-answer="yes"]')
+        pg.wait_for_function("() => !/自動で直した行/.test(document.querySelector('.grid__table').innerText)", timeout=10000)
+        self.assertEqual(count(), before)
+
+    def test_8_export_csv_to_folder(self):
+        """出力: 「ファイルに保存」で、決めた出力先へ直接書く(ダウンロードしない)。"""
+        self.open_list("作業")
+        pg = self.page
+        pg.click("#actOut")
+        pg.click("#outSave")
+        pg.wait_for_selector("dialog[open] #expName")
+        pg.fill("dialog[open] #expName", "自動の出力")
+        pg.click('dialog[open] [data-x="save"]')
+        pg.wait_for_selector('dialog[open] [data-x="done"]:not([hidden])', timeout=10000)
+        files = sorted(self.export_dir.glob("自動の出力*.csv"))
+        self.assertEqual(len(files), 1, list(self.export_dir.glob("*")))
+        text = files[0].read_bytes().decode("cp932")
+        self.assertIn("作業名", text.splitlines()[0])
+        self.assertIn("台車", text)
+        pg.keyboard.press("Escape")
+
+    def test_9_settings_save_persists(self):
+        """設定: 動作の設定を保存すると設定ファイルに残り、開き直しても同じ。"""
+        pg = self.page
+        pg.goto(self.base + "/settings?tab=behavior")
+        pg.wait_for_selector("#reloginMinutes")
+        pg.fill("#reloginMinutes", "23")
+        pg.click("#saveBehavior")
+        pg.wait_for_function("() => /保存しました/.test(document.body.innerText)", timeout=10000)
+        conf = json.loads(self.cfg.read_text(encoding="utf-8"))
+        self.assertEqual(str(conf.get("relogin_minutes")), "23")
+        pg.reload()
+        pg.wait_for_selector("#reloginMinutes")
+        self.assertEqual(pg.input_value("#reloginMinutes"), "23")
+
+    def test_10_detail_toggle_survives_reload(self):
+        """一覧の「詳細」の出す・隠すは、開き直しても同じ(Rust 版は設定ファイル、Python 版はブラウザ)。"""
+        self.open_list("作業")
+        pg = self.page
+        hidden = lambda: pg.eval_on_selector("#lvBody", "e => e.classList.contains('no-detail')")
+        start = hidden()
+        pg.click("#actDetail")
+        pg.wait_for_timeout(500)
+        self.assertEqual(hidden(), not start)
+        self.open_list("作業")
+        pg.wait_for_timeout(500)
+        self.assertEqual(hidden(), not start)
+        pg.click("#actDetail")                            # 元に戻す
+        pg.wait_for_timeout(500)
+
+
+try:
+    from tests.test_rust_parity import rust_bin
+except Exception:                                          # noqa: BLE001
+    rust_bin = lambda: None                                # noqa: E731
+
+
+@unittest.skipIf(sync_playwright is None or rust_bin() is None, "Playwright か Rust 版が無い")
+class RustUiFlowTest(UiFlowTest):
+    """同じ操作を Rust 版(DBViewer.exe と同じ本体のブラウザ版)で。データ・設定は試験だけの写し。"""
+
+    @classmethod
+    def _spawn(cls, env: dict) -> subprocess.Popen:
+        env = dict(env, DBVIEWER_APP_ROOT=str(ROOT), DBVIEWER_QUIET="1")
+        return subprocess.Popen([str(rust_bin()), "--browser", "--no-browser"], env=env, cwd=str(ROOT),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+
+    def test_11_stop_and_double_launch(self):
+        """止める・二重起動: 2 つ目はブラウザ版の URL を答えて終わる。--stop で止まり、ロックも残らない。"""
+        r = subprocess.run([str(rust_bin()), "--browser", "--launcher-protocol", "1"], env=dict(self.env, DBVIEWER_APP_ROOT=str(ROOT)),
+                           capture_output=True, timeout=60)
+        ev = json.loads(r.stdout.decode("utf-8").splitlines()[0])
+        self.assertEqual((r.returncode, ev["event"], ev["reused"], ev["url"].rstrip("/")), (0, "ready", True, self.base))
 
 if __name__ == "__main__":
     unittest.main()

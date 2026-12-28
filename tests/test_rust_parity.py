@@ -53,9 +53,11 @@ def free_port() -> int:
 class _Server:
     """1 つの版を立てる。それぞれ自分だけのローカル領域・ログ・ポートを使う(設定と DB は同じ)。"""
 
-    def __init__(self, kind: str, root: Path, cfg: Path, port: int, *, watch_idle: bool = False):
+    def __init__(self, kind: str, root: Path, cfg: Path, port: int, *, watch_idle: bool = False,
+                 local_dir: Path | None = None, log_dir: Path | None = None, sub: str | None = None):
         self.kind = kind
-        self.dir = root / kind
+        self.dir = root / (sub or kind)
+        port = port or free_port()
         app_json = self.dir / "app.json"
         self.dir.mkdir(exist_ok=True)                    # 試験によっては、版のフォルダに先に物を置いておく
         conf = json.loads((ROOT / "config" / "app.json").read_text(encoding="utf-8"))
@@ -63,8 +65,8 @@ class _Server:
         conf["server"]["port_retry"] = 0
         app_json.write_text(json.dumps(conf, ensure_ascii=False), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("DBVIEWER_", "FAKE_OFFICE"))}
-        env.update(DBVIEWER_CONFIG_PATH=str(cfg), DBVIEWER_LOG_DIR=str(self.dir / "logs"),
-                   DBVIEWER_LOCAL_DIR=str(self.dir / "local"), DBVIEWER_DISTRIBUTION_DIR=str(self.dir / "dist"),
+        env.update(DBVIEWER_CONFIG_PATH=str(cfg), DBVIEWER_LOG_DIR=str(log_dir or self.dir / "logs"),
+                   DBVIEWER_LOCAL_DIR=str(local_dir or self.dir / "local"), DBVIEWER_DISTRIBUTION_DIR=str(self.dir / "dist"),
                    DBVIEWER_APP_CONFIG=str(app_json), DBVIEWER_APP_ROOT=str(ROOT),
                    PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                    USERNAME="Xfa-Ngyinazawa", COMPUTERNAME="NLM-NGY-240638")
@@ -98,10 +100,10 @@ class _Server:
         self.url = found[0]
         self.base = self.url.split("/?")[0].rstrip("/")
         self.token = self.url.split("t=", 1)[1] if "t=" in self.url else ""
-        self.lock = self.dir / "local" / "runtime" / "main.lock"
+        self.lock = (local_dir or self.dir / "local") / "runtime" / "main.lock"
         if not self.token:
             self.token = self._token_from_page()
-        self.lock = self.dir / "local" / "runtime" / "main.lock"
+        self.lock = (local_dir or self.dir / "local") / "runtime" / "main.lock"
         self._wait_ready()
 
     def _token_from_page(self) -> str:
@@ -1801,9 +1803,10 @@ class RustParityR6bTest(_TwinBase):
             return out
         a, b = mask(self.records(self.py)), mask(self.records(self.rs))
         self.assertGreaterEqual(len([r for r in a if r.get("ev") == "accdb.convert"]), 5)
-        for x, y in zip(a, b):
-            self.assertEqual(x, y)
-        self.assertEqual(len(a), len(b))
+        # 長い処理の終わり(job.failed など、処理のスレッドが書く)と要求の記録は、どちらが先に書かれるかが毎回揺れる。
+        # 中身が同じかを、並びに左右されずに比べる
+        key = lambda r: json.dumps(r, ensure_ascii=False, sort_keys=True)
+        self.assertEqual(sorted(map(key, a)), sorted(map(key, b)))
 
     def get_both(self, path):
         return self.both(path, None, method="GET")
@@ -2067,7 +2070,8 @@ class RustParityR8Test(_TwinBase):
         """前の置き場所(ツール名のフォルダの 1 つ上)・ほかの PC の記録・ほかのツールの行・前の名前のなぜなぜ。"""
         import datetime as _dt
         day = _dt.date.today().strftime("%Y%m%d")
-        now = _dt.datetime.now().isoformat(timespec="seconds")
+        # 起動の記録より後の時刻にする(秒が重なると、版ごとの起動の時刻しだいで並びが揺れた)
+        now = (_dt.datetime.now() + _dt.timedelta(seconds=5)).isoformat(timespec="seconds")
         for srv in (self.py, self.rs):
             base = srv.dir / "logs"
             lines = [{"t": now, "lv": "ERROR", "ev": "error.server", "rid": "old00001", "pc": "古いPC", "msg": "前の場所"},

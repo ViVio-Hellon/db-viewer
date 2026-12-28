@@ -71,7 +71,13 @@ class ExeDistTest(unittest.TestCase):
     def test_builds_only_what_the_exe_needs(self) -> None:
         exe = self.tmp / "DBViewer.exe"
         exe.write_bytes(b"MZ fake")
-        out, lines = make_exe_dist.build(self.tmp / "out", exe=exe, with_settings=False)
+        db = self.tmp / "s.sqlite3"
+        import sqlite3
+        sqlite3.connect(db).close()
+        out, lines = make_exe_dist.build(self.tmp / "out", exe=exe, with_settings=False, sample_db=db, make_zip=True)
+        self.assertTrue((self.tmp / "out.zip").is_file())
+        conf = __import__("json").loads((out / "試し用データ" / "user_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(conf["db_path"], "試し用データ\\作業\\作業標準管理システム.sqlite3")
         self.assertEqual((out / "DBビューア.exe").read_bytes(), b"MZ fake")
         for name in make_exe_dist.ENTRIES:
             self.assertEqual((out / name).read_bytes(), (ENTRY / name).read_bytes(), name)
@@ -89,12 +95,27 @@ class ExeDistTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             make_exe_dist.build(ROOT / "dist_試験", exe=exe)
 
-    def test_check_stops_forbidden(self) -> None:
-        out = self.tmp / "bad"
-        out.mkdir()
+    def test_check_stops_forbidden_and_missing(self) -> None:
+        exe = self.tmp / "DBViewer.exe"
+        exe.write_bytes(b"MZ")
+        db = self.tmp / "s.sqlite3"
+        import sqlite3
+        sqlite3.connect(db).close()
+        out, _ = make_exe_dist.build(self.tmp / "ok", exe=exe, with_settings=False, sample_db=db)
         (out / "x.py").write_text("print()", encoding="utf-8")
         with self.assertRaises(SystemExit):
             make_exe_dist.check(out)
+        (out / "x.py").unlink()
+        make_exe_dist.check(out)
+        (out / "試しに起動.bat").unlink()                   # 欠けたら失敗
+        with self.assertRaises(SystemExit):
+            make_exe_dist.check(out)
+
+    def test_trial_bat_points_everything_to_the_copy(self) -> None:
+        t = _text(ENTRY / "試しに起動.bat")
+        for key in ("DBVIEWER_CONFIG_PATH", "DBVIEWER_LOCAL_DIR", "DBVIEWER_LOG_DIR", "DBVIEWER_DISTRIBUTION_DIR"):
+            self.assertIn(f'set "{key}=%WORK%', t)
+        self.assertIn('copy /y "%HERE%試し用データ\\作業標準管理システム.sqlite3"', t)
 
 
 if __name__ == "__main__":

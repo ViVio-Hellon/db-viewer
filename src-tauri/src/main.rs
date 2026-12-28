@@ -126,6 +126,21 @@ fn handle(core: &desktop::Core, request: Request<Vec<u8>>) -> Response<Vec<u8>> 
 // ------------------------------------------------------------------
 static WINDOWS: AtomicU64 = AtomicU64::new(1);
 
+/// 試験のときだけ(環境変数 DBVIEWER_WEBVIEW_DEBUG_PORT)、窓(WebView2)に外から Playwright でつなぐ口を開ける
+/// (scripts/desktop_ui_check.py が窓のボタンを押すため)。ふだんは何も足さない。
+/// 同じ WebView2 の窓どうしは同じ引数でないと開けないので、帳票の窓にも同じものを付ける
+fn webview_args() -> Option<String> {
+    let port: u16 = std::env::var("DBVIEWER_WEBVIEW_DEBUG_PORT").ok()?.trim().parse().ok()?;
+    Some(format!("--remote-debugging-port={port} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"))
+}
+
+fn with_args<'a, R: tauri::Runtime, M: Manager<R>>(b: WebviewWindowBuilder<'a, R, M>) -> WebviewWindowBuilder<'a, R, M> {
+    match webview_args() {
+        Some(a) => b.additional_browser_args(&a),
+        None => b,
+    }
+}
+
 /// 帳票・印刷を別の窓で開く。`url` はアプリの中の経路(`/report/preview` など)だけ受ける。
 #[tauri::command]
 async fn open_window(app: AppHandle, url: String, title: Option<String>) -> Result<(), String> {
@@ -133,7 +148,7 @@ async fn open_window(app: AppHandle, url: String, title: Option<String>) -> Resu
         return Err("アプリの中の経路だけ開けます".into());
     }
     let label = format!("report-{}", WINDOWS.fetch_add(1, Ordering::SeqCst));
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::External(app_url(&url)))
+    with_args(WebviewWindowBuilder::new(&app, label, WebviewUrl::External(app_url(&url))))
         .title(title.unwrap_or_else(|| TITLE.to_string()))
         .inner_size(1100.0, 900.0)
         .disable_drag_drop_handler()
@@ -283,7 +298,7 @@ fn run_desktop() {
             for_setup.on_shutdown(move || handle.exit(0));
             let handle = app.handle().clone();
             control::set_exit_hook(move || handle.exit(0));
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(app_url("/")))
+            with_args(WebviewWindowBuilder::new(app, "main", WebviewUrl::External(app_url("/"))))
                 .title(TITLE)
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1024.0, 680.0)
