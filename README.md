@@ -26,7 +26,7 @@ Excel VBA + Access（.accdb）で動いている「汎用システム」（現�
 ## 前提（配布先 PC の制約）
 
 - 0.49.0 から **Python を使わない**(DBViewer.exe 1 つ。本体は Rust の `rs/`、窓は `src-tauri/`)。現場の PC に
-  Python・Rust・Node などを入れる必要は無い。Python 版は印 `before-r10`(コミット f142a8b)まで
+  Python・Rust・Node などを入れる必要は無い。Python 版はブランチ `before-r10`(コミット f142a8b)まで。戻し方は [docs/戻し方_R10前.md](docs/戻し方_R10前.md)
 - Access の読み取りは `cscript.exe → VBScript → ADODB.Connection → Microsoft ACE OLE DB → .accdb` の経路のまま
 - 業務データは共有フォルダ上の SQLite（.sqlite3）。設定・ログの置き場所と形は前の版と同じ
 

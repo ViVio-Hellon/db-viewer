@@ -4,7 +4,7 @@
 > 進めたら更新する(作業目的・未完了・次にすることを最新に)。
 
 ## 作業目的
-**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R8 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 48 件)。**R0〜R10 済(0.49.0。Python を取り除いた。戻す先は f142a8b = 印 before-r10。印は GitHub へ送れず手元だけ)**。見本は all-lines-graph-analysis c8ac1b9(/home/user/vivio-hellon/ に複製)、確認スクリプトは python-business-tools-launcher/contract/contract_check.ps1。
+**いま: Python → Rust 全面移行**(依頼 12/25)。設計は docs/Rust移行設計.md と https://claude.ai/artifact/8x8m8eTsx9ni7fC13M4UXq 。R0〜R10 の 11 段。4 点とも推奨どおりで決定(1 exe で窓/ブラウザ切替・試験は Rust+Node へ・Parquet は後・cscript 残す)。**R0〜R8 済**(rs/ に Rust 版、差分試験 tests/test_rust_parity.py 48 件)。**R0〜R10 済(0.49.0。Python を取り除いた。戻す先はブランチ before-r10 = f142a8b(GitHub にある)。手順は docs/戻し方_R10前.md)**。見本は all-lines-graph-analysis c8ac1b9(/home/user/vivio-hellon/ に複製)、確認スクリプトは python-business-tools-launcher/contract/contract_check.ps1。
 以前から: DBビューア(VBA の汎用システムを Python Web に移植したもの)の改修と不具合修正。
 ブランチ `claude/practical-faraday-uaqid6` に push(PR は頼まれたときだけ)。最新は 0.47.0。
 
